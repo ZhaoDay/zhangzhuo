@@ -14,6 +14,7 @@ final class WorkspaceLauncherProbe: NSObject, NSApplicationDelegate {
     private var opened = 0
     private var fitted = 0
     private var minimized = 0
+    private var switched = 0
     private var closed = 0
     private var returned = 0
     private var zoomActions: [UInt8] = []
@@ -32,6 +33,11 @@ final class WorkspaceLauncherProbe: NSObject, NSApplicationDelegate {
         try? await Task.sleep(nanoseconds: milliseconds * 1_000_000)
     }
 
+    private func waitFor(_ condition: () -> Bool) async -> Bool {
+        for _ in 0..<40 { if condition() { return true }; await pause(50) }
+        return condition()
+    }
+
     private func click(_ info: [String: Any]) async {
         launcher.sendProbeClick(info)
         await pause(100)
@@ -42,10 +48,10 @@ final class WorkspaceLauncherProbe: NSObject, NSApplicationDelegate {
         let before = initial["barButtons"] as? [[String: Any]] ?? []
         let after = snapshot["barButtons"] as? [[String: Any]] ?? []
         checks[name + "BarFrameUnchanged"] = snapshot["barFrame"] as? String == initial["barFrame"] as? String
-        checks[name + "ButtonPositionsUnchanged"] = before.count == 2 && after.count == 2 && zip(before, after).allSatisfy { first, second in
+        checks[name + "ButtonPositionsUnchanged"] = before.count == 3 && after.count == 3 && zip(before, after).allSatisfy { first, second in
             ["x", "y", "width", "height"].allSatisfy { first[$0] as? Double == second[$0] as? Double } && first["windowID"] as? Int == second["windowID"] as? Int
         }
-        checks[name + "OriginalControlsVisible"] = after.compactMap { $0["title"] as? String } == ["收起", "最小化"]
+        checks[name + "OriginalControlsVisible"] = after.compactMap { $0["title"] as? String } == ["收起", "最小化", "切换"]
         let panels = snapshot["panels"] as? [[String: Any]] ?? []
         checks[name + "TwoIndependentVisiblePanels"] = panels.count == 2 && panels.allSatisfy { $0["visible"] as? Bool == true } && Set(panels.compactMap { $0["windowID"] as? Int }).count == 2
         let bar = NSRectFromString(snapshot["barFrame"] as? String ?? "")
@@ -61,6 +67,9 @@ final class WorkspaceLauncherProbe: NSObject, NSApplicationDelegate {
         let buttons = launcher.snapshot()["barButtons"] as? [[String: Any]] ?? []
         if let minimize = buttons.first(where: { $0["title"] as? String == "最小化" }) { await click(minimize) }
         checks[name + "MinimizeHandlerWorks"] = [fitted, minimized, closed] == [before[0], before[1] + 1, before[2]]
+        let beforeSwitch = switched
+        if let previous = buttons.first(where: { $0["title"] as? String == "切换" }) { await click(previous) }
+        checks[name + "SwitchHandlerWorks"] = switched == beforeSwitch + 1
     }
 
     private func checkSecondaryWindowHandlers() async {
@@ -186,6 +195,12 @@ final class WorkspaceLauncherProbe: NSObject, NSApplicationDelegate {
             catch { checks["rejectsMainDisplayWindow"] = true }
             do { try target.perform(.minimize); checks["revalidatesMovedWindow"] = false }
             catch { checks["revalidatesMovedWindow"] = true }
+            let controller = WorkspaceController()
+            controller.launcher.show(on: id)
+            controller.performWorkspaceWindowOperation(.minimize, target: target)
+            checks["failedMinimizeDoesNotOpenApplications"] = !controller.launcher.isExpanded
+            checks["failedMinimizeShowsNonblockingFeedback"] = controller.launcher.snapshot()["feedbackVisible"] as? Bool == true && controller.launcher.snapshot()["feedbackIgnoresMouse"] as? Bool == true
+            controller.stop()
             let selectedMain = axApplicationWindow(pid: target.application.processIdentifier, workspaceBounds: CGDisplayBounds(id))
             checks["selectsExistingMainDisplayWindow"] = selectedMain.map { CFEqual($0, target.window) } == true
             let placed = try await presentWorkspaceApplication(target.application, on: CGDisplayBounds(id), bottomInset: WorkspaceLauncher.applicationBottomInset, preferredWindow: selectedMain)
@@ -221,6 +236,7 @@ final class WorkspaceLauncherProbe: NSObject, NSApplicationDelegate {
             checks["realApplicationZoomReset"] = fixtureState()["zoomReset"] as? Int == 1
             var fitTask: Task<Void, Never>?
             launcher.onFitWindow = { [weak self] in
+                self?.result["fixtureFitButtonInvocations"] = (self?.result["fixtureFitButtonInvocations"] as? Int ?? 0) + 1
                 fitTask = Task { @MainActor in
                     do {
                         try target.validate()
@@ -230,7 +246,9 @@ final class WorkspaceLauncherProbe: NSObject, NSApplicationDelegate {
             }
             if let fit = (launcher.snapshot()["buttons"] as? [[String: Any]])?.first(where: { $0["title"] as? String == "适配窗口" }) { await click(fit) }
             await fitTask?.value
-            checks["realFitWorksWhileExpanded"] = launcher.isExpanded && abs((axFrame(target.window)?.height ?? 0) - (CGDisplayBounds(id).height - 42 - WorkspaceLauncher.applicationBottomInset)) < 8
+            checks["realFitWorksWhileExpanded"] = await waitFor {
+                launcher.isExpanded && abs((axFrame(target.window)?.height ?? 0) - (CGDisplayBounds(id).height - 42 - WorkspaceLauncher.applicationBottomInset)) < 8
+            }
             launcher.onMinimizeWindow = { [weak self] in
                 do { try target.perform(.minimize) } catch { self?.result["minimizeError"] = error.localizedDescription }
             }
@@ -254,12 +272,13 @@ final class WorkspaceLauncherProbe: NSObject, NSApplicationDelegate {
             let closeTarget = try WorkspaceWindowTarget.capture(on: id)
             guard closeTarget.application.processIdentifier == fixture?.processIdentifier else { throw desktopError("关闭目标不是专用空窗口") }
             launcher.onCloseWindow = { [weak self] in
+                self?.result["fixtureCloseButtonInvocations"] = (self?.result["fixtureCloseButtonInvocations"] as? Int ?? 0) + 1
                 do { try closeTarget.perform(.close) } catch { self?.result["closeError"] = error.localizedDescription }
             }
             if let buttons = launcher.snapshot()["buttons"] as? [[String: Any]],
                let close = buttons.first(where: { $0["title"] as? String == "关闭窗口" }) { await click(close) }
-            await pause(350)
-            checks["realWindowClosed"] = fixtureState()["closeRequested"] as? Bool == true && fixtureState()["visible"] as? Bool == false
+            checks["realCloseButtonInvokedOnce"] = result["fixtureCloseButtonInvocations"] as? Int == 1
+            checks["realWindowClosed"] = await waitFor { fixtureState()["closeRequested"] as? Bool == true && fixtureState()["visible"] as? Bool == false }
             checks["closeDoesNotQuitApplication"] = fixture?.isRunning == true
             _ = target.application.terminate()
             await pause(350)
@@ -295,6 +314,109 @@ final class WorkspaceLauncherProbe: NSObject, NSApplicationDelegate {
         } catch {
             checks["realWindowOperationsCompleted"] = false
             result["windowOperationsError"] = error.localizedDescription
+        }
+    }
+
+    private func checkMinimizeAndSwitch(on id: CGDirectDisplayID, directory: URL) async {
+        guard let fixturePath = desktopArgument("--window-fixture") else { return }
+        let original = NSWorkspace.shared.frontmostApplication
+        var fixtures: [NSRunningApplication] = []
+        let actions = WorkspaceWindowActions(launcher: launcher, displayID: { id })
+        defer {
+            actions.stop()
+            for fixture in fixtures where fixture.isRunning { fixture.terminate() }
+            original?.activate(options: [])
+        }
+        func wait(_ condition: () -> Bool) async -> Bool {
+            for _ in 0..<40 { if condition() { return true }; await pause(50) }
+            return condition()
+        }
+        func start(_ name: String) async throws -> WorkspaceWindowTarget {
+            let fixture = try await openFixture(path: fixturePath, arguments: [String(id), directory.appendingPathComponent(name + ".json").path, "--main-window"])
+            fixtures.append(fixture)
+            guard await wait({ NSWorkspace.shared.frontmostApplication?.processIdentifier == fixture.processIdentifier &&
+                (try? WorkspaceWindowTarget.captureVisible(on: id))?.application.processIdentifier == fixture.processIdentifier }) else {
+                throw desktopError("切换测试窗口未显示在最前面")
+            }
+            return try WorkspaceWindowTarget.capture(on: id)
+        }
+        func clickBar(_ title: String) async throws {
+            guard let info = (launcher.snapshot()["barButtons"] as? [[String: Any]])?.first(where: { $0["title"] as? String == title }) else {
+                throw desktopError("缺少应用栏按钮：\(title)")
+            }
+            await click(info)
+        }
+        func topPID() -> pid_t? { (try? WorkspaceWindowTarget.captureVisible(on: id))?.application.processIdentifier }
+        do {
+            launcher.collapse()
+            let first = try await start("switch-first")
+            actions.remember(first)
+            let second = try await start("switch-second")
+            actions.remember(second)
+            let secondElement = AXUIElementCreateApplication(second.application.processIdentifier)
+            guard let sibling = (axValue(secondElement, kAXWindowsAttribute) as? [AXUIElement])?.first(where: {
+                axFrame($0).map { !isWorkspaceWindowFrame($0, in: CGDisplayBounds(id)) } == true
+            }) else { throw desktopError("切换测试缺少主屏同应用窗口") }
+            let siblingFrame = axFrame(sibling)
+            let cursor = CGEvent(source: nil)?.location
+            let frames = [axFrame(first.window), axFrame(second.window)]
+            launcher.onSwitchPreviousApplication = { [weak self] in
+                self?.result["fixtureSwitchButtonInvocations"] = (self?.result["fixtureSwitchButtonInvocations"] as? Int ?? 0) + 1
+                actions.switchToPreviousApplication()
+            }
+            launcher.onMinimizeWindow = { [weak self] in
+                // Refuse to run a destructive fixture action if a user's window
+                // has become the top workspace window between test steps.
+                guard let pid = topPID(), fixtures.contains(where: { $0.processIdentifier == pid }) else {
+                    self?.checks["fixtureMinimizeTargetSafe"] = false; return
+                }
+                actions.perform(.minimize)
+            }
+            await pause(200)
+            try await clickBar("切换")
+            checks["switchReturnsToPreviousWorkspaceApp"] = await wait { !actions.isSwitching && topPID() == first.application.processIdentifier && NSWorkspace.shared.frontmostApplication?.processIdentifier == first.application.processIdentifier }
+            guard checks["switchReturnsToPreviousWorkspaceApp"] == true else { throw desktopError("未切回第一个专用窗口") }
+            try await clickBar("切换")
+            checks["switchTogglesBackToCurrentWorkspaceApp"] = await wait { !actions.isSwitching && topPID() == second.application.processIdentifier && NSWorkspace.shared.frontmostApplication?.processIdentifier == second.application.processIdentifier }
+            guard checks["switchTogglesBackToCurrentWorkspaceApp"] == true else { throw desktopError("未切回第二个专用窗口") }
+            checks["switchPreservesBothWindowFrames"] = frames == [axFrame(first.window), axFrame(second.window)]
+            checks["switchPreservesMainSibling"] = axFrame(sibling) == siblingFrame && axValue(sibling, kAXMinimizedAttribute) as? Bool != true
+            AXUIElementPerformAction(sibling, kAXRaiseAction as CFString)
+            checks["mainSiblingGetsFocusForMinimizeTest"] = await wait {
+                axWindow(pid: second.application.processIdentifier).map { CFEqual($0, sibling) } == true
+            }
+            checks["visibleSelectionIgnoresMainDisplayFocus"] = topPID() == second.application.processIdentifier
+            try await clickBar("最小化")
+            checks["minimizeWorksWithMainDisplayFocus"] = await wait { axValue(second.window, kAXMinimizedAttribute) as? Bool == true }
+            checks["minimizeLeavesMainSiblingVisible"] = axFrame(sibling) == siblingFrame && axValue(sibling, kAXMinimizedAttribute) as? Bool != true
+            checks["successfulMinimizeKeepsMenuCollapsed"] = !launcher.isExpanded
+            try await clickBar("最小化")
+            checks["rapidSecondMinimizeDoesNotMinimizeUnderlyingApp"] = axValue(first.window, kAXMinimizedAttribute) as? Bool != true
+            try await clickBar("切换")
+            checks["switchRestoresPreviouslyMinimizedApp"] = await wait { !actions.isSwitching && topPID() == second.application.processIdentifier && axValue(second.window, kAXMinimizedAttribute) as? Bool == false }
+            checks["restoringPreviousAppKeepsFrame"] = axFrame(second.window) == frames[1]
+            launcher.expand()
+            if let more = (launcher.snapshot()["buttons"] as? [[String: Any]])?.first(where: { $0["title"] as? String == "更多应用" }) { await click(more) }
+            checks["searchFocusReadyForMinimizeTest"] = launcher.snapshot()["searchHasKeyboardFocus"] as? Bool == true
+            await pause(650)
+            try await clickBar("最小化")
+            checks["minimizeWorksWhileSearchHasFocus"] = await wait { axValue(second.window, kAXMinimizedAttribute) as? Bool == true }
+            checks["minimizeClosesSearchWithoutOpeningApplications"] = !launcher.isExpanded && launcher.snapshot()["searching"] as? Bool == false
+            try await clickBar("切换")
+            checks["switchRestoresAppAfterSearchMinimize"] = await wait { !actions.isSwitching && topPID() == second.application.processIdentifier }
+            try await first.sendToMainDisplay()
+            launcher.collapse()
+            await pause(650)
+            checks["staleTargetOperationRejected"] = !actions.perform(.minimize, target: first)
+            checks["staleTargetFailureKeepsMenuCollapsed"] = !launcher.isExpanded && launcher.snapshot()["feedbackVisible"] as? Bool == true
+            let before = topPID()
+            try await clickBar("切换")
+            await pause(350)
+            checks["switchRejectsPreviousWindowMovedToMain"] = topPID() == before && axValue(first.window, kAXMinimizedAttribute) as? Bool != true && !launcher.isExpanded
+            checks["windowActionsKeepPhysicalPointer"] = CGEvent(source: nil)?.location == cursor
+        } catch {
+            checks["minimizeAndSwitchOperationsCompleted"] = false
+            result["minimizeAndSwitchError"] = error.localizedDescription
         }
     }
 
@@ -339,6 +461,7 @@ final class WorkspaceLauncherProbe: NSObject, NSApplicationDelegate {
         launcher.onOpenApplication = { [weak self] _ in self?.opened += 1 }
         launcher.onFitWindow = { [weak self] in self?.fitted += 1 }
         launcher.onMinimizeWindow = { [weak self] in self?.minimized += 1 }
+        launcher.onSwitchPreviousApplication = { [weak self] in self?.switched += 1 }
         launcher.onCloseWindow = { [weak self] in self?.closed += 1 }
         launcher.onSendWindowToMainDisplay = { [weak self] in self?.returned += 1 }
         launcher.onZoomApplication = { [weak self] action in self?.zoomActions.append(action) }
@@ -353,11 +476,11 @@ final class WorkspaceLauncherProbe: NSObject, NSApplicationDelegate {
         let initial = launcher.snapshot()
         result["initial"] = initial
         if let buttons = initial["buttons"] as? [[String: Any]] {
-            checks["compactTitlesFit"] = buttons.count == 2 && buttons.allSatisfy { $0["contentFits"] as? Bool == true }
-            checks["compactButtonsFillWidth"] = buttons.reduce(0.0) { $0 + ($1["width"] as? Double ?? 0) } >= 270
+            checks["compactTitlesFit"] = buttons.count == 3 && buttons.allSatisfy { $0["contentFits"] as? Bool == true }
+            checks["compactButtonsFillWidth"] = buttons.reduce(0.0) { $0 + ($1["width"] as? Double ?? 0) } >= 360
             checks["compactTouchHeight"] = buttons.allSatisfy { $0["height"] as? Double == 56 }
         }
-        checks["compactBarUsesShortWidth"] = NSRectFromString(initial["barFrame"] as? String ?? "").width == 320
+        checks["compactBarUsesShortWidth"] = NSRectFromString(initial["barFrame"] as? String ?? "").width == 440
         result["inputMethod"] = "Isolated AppKit window events; OPPO input requires phone acceptance"
         checks["visibleOnExistingDisplay"] = initial["visible"] as? Bool == true && initial["displayID"] as? UInt32 == id
         checks["cannotBecomeKey"] = initial["canBecomeKey"] as? Bool == false
@@ -376,7 +499,7 @@ final class WorkspaceLauncherProbe: NSObject, NSApplicationDelegate {
         checks["collapseRestoresApplicationLabel"] = (launcher.snapshot()["barButtons"] as? [[String: Any]])?.first?["title"] as? String == "应用"
         if let toggle = (initial["barButtons"] as? [[String: Any]])?.first { await click(toggle) }
         checks["samePositionThirdClickExpands"] = launcher.isExpanded
-        checks["compactHasOnlyTwoControls"] = (initial["buttons"] as? [[String: Any]])?.compactMap { $0["title"] as? String } == ["应用", "最小化"]
+        checks["compactHasThreeControls"] = (initial["buttons"] as? [[String: Any]])?.compactMap { $0["title"] as? String } == ["应用", "最小化", "切换"]
         if let buttons = launcher.snapshot()["buttons"] as? [[String: Any]] {
             for title in ["⌘＋", "⌘－", "⌘0 还原"] {
                 if let button = buttons.first(where: { $0["title"] as? String == title }) { await click(button) }
@@ -535,13 +658,14 @@ final class WorkspaceLauncherProbe: NSObject, NSApplicationDelegate {
             await pause(250)
         }
         await checkWindowOperations(on: id, directory: directory)
+        await checkMinimizeAndSwitch(on: id, directory: directory)
         launcher.expand()
         launcher.hide()
         checks["hideRemovesBothPanels"] = (launcher.snapshot()["panels"] as? [[String: Any]])?.allSatisfy { $0["visible"] as? Bool == false } == true
         checks["hideWorks"] = launcher.snapshot()["visible"] as? Bool == false
         launcher.show(on: id)
         checks["showWorks"] = launcher.snapshot()["visible"] as? Bool == true
-        checks["showRestoresOnlyCompactBar"] = launcher.snapshot()["overlayVisible"] as? Bool == false && (launcher.snapshot()["buttons"] as? [[String: Any]])?.count == 2
+        checks["showRestoresOnlyCompactBar"] = launcher.snapshot()["overlayVisible"] as? Bool == false && (launcher.snapshot()["buttons"] as? [[String: Any]])?.count == 3
         launcher.expand()
         if let more = (launcher.snapshot()["buttons"] as? [[String: Any]])?.first(where: { $0["title"] as? String == "更多应用" }) { await click(more) }
         launcher.hide()
@@ -560,7 +684,7 @@ final class WorkspaceLauncherProbe: NSObject, NSApplicationDelegate {
         checks["stopRemovesPanel"] = launcher.snapshot()["visible"] as? Bool == false
         checks["stopRemovesBothPanels"] = (launcher.snapshot()["panels"] as? [[String: Any]])?.isEmpty == true
         launcher.show(on: id)
-        checks["showAfterStopCreatesFreshBar"] = launcher.snapshot()["visible"] as? Bool == true && launcher.snapshot()["overlayVisible"] as? Bool == false && (launcher.snapshot()["barButtons"] as? [[String: Any]])?.count == 2
+        checks["showAfterStopCreatesFreshBar"] = launcher.snapshot()["visible"] as? Bool == true && launcher.snapshot()["overlayVisible"] as? Bool == false && (launcher.snapshot()["barButtons"] as? [[String: Any]])?.count == 3
         launcher.stop()
         result["checks"] = checks
         result["passed"] = checks.values.allSatisfy { $0 }

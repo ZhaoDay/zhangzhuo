@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 final class WorkspaceController: NSObject, NSWindowDelegate {
     let workspace = PortraitWorkspace()
     let launcher = WorkspaceLauncher()
+    private lazy var windowActions = WorkspaceWindowActions(launcher: launcher, displayID: { [weak self] in self?.workspace.displayID ?? 0 })
     var advancedPanel: NSStackView!
     var advancedButton: NSButton!
     let pinnedPanel = PinnedApplicationList()
@@ -142,11 +143,13 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
         launcher.onOpenApplication = { [weak self] url in self?.openApplication(url) }
         launcher.onFitWindow = { [weak self] in self?.fitCurrentWorkspaceWindow() }
         launcher.onMinimizeWindow = { [weak self] in self?.performWorkspaceWindowOperation(.minimize) }
+        launcher.onSwitchPreviousApplication = { [weak self] in self?.windowActions.switchToPreviousApplication() }
         launcher.onCloseWindow = { [weak self] in self?.performWorkspaceWindowOperation(.close) }
         launcher.onSendWindowToMainDisplay = { [weak self] in self?.sendCurrentWorkspaceWindowHome() }
         launcher.onZoomApplication = { [weak self] action in self?.zoomWorkspaceApplication(action) }
         launcher.onMoveCurrentApplication = { [weak self] in self?.moveCurrentApplication() }
         launcher.onPrepareQuitApplication = { [weak self] in self?.prepareWorkspaceQuit() }
+        _ = windowActions
     }
 
     func show() {
@@ -560,6 +563,7 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
     }
     func openApplication(_ url: URL, document: URL? = nil) {
         guard workspace.isOnline, virtualBounds == workspace.bounds else { state.stringValue = "请等小屏准备完成。"; return }
+        windowActions.rememberCurrent()
         launchTask?.cancel()
         let current = generation
         state.stringValue = "正在打开并移入小屏…"
@@ -602,6 +606,7 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
                     placedWindow = try await placeApplication(app, on: virtualBounds, preferredWindow: existingWindow)
                 }
                 controlledApp = app
+                windowActions.remember(WorkspaceWindowTarget(application: app, window: placedWindow, displayID: workspace.displayID))
                 if document == nil {
                     launcher.remember(url)
                     launcher.setStatus(workspacePlacementMessage(placedWindow, in: virtualBounds, bottomInset: WorkspaceLauncher.applicationBottomInset))
@@ -721,19 +726,7 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
     }
 
     func performWorkspaceWindowOperation(_ operation: WorkspaceWindowOperation, target: WorkspaceWindowTarget? = nil) {
-        do {
-            let target = try target ?? WorkspaceWindowTarget.capture(on: workspace.displayID)
-            try target.perform(operation)
-            switch operation {
-            case .minimize: launcher.setStatus("窗口已最小化，点应用可重新打开")
-            case .close: launcher.setStatus("已请求关闭窗口；未保存内容按 App 提示处理")
-            case .quit: launcher.setStatus("已请求退出 \(target.application.localizedName ?? "App")")
-            }
-            launcher.collapse()
-        } catch {
-            launcher.setStatus(error.localizedDescription)
-            launcher.expand()
-        }
+        windowActions.perform(operation, target: target)
     }
 
     func prepareWorkspaceQuit() -> WorkspaceQuitAction? {
@@ -1037,6 +1030,7 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
         #endif
     }
     func stop() {
+        windowActions.stop()
         launcher.stop()
         timer?.invalidate(); timer = nil
         oppoTask?.cancel(); oppoTask = nil

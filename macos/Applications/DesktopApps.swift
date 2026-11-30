@@ -247,11 +247,63 @@ struct WorkspaceWindowTarget {
         return target
     }
 
-    func validate() throws {
+    /// WindowServer order selects the window the phone actually shows, even
+    /// when keyboard focus belongs to the main display or the launcher search.
+    static func visibleTargets(on displayID: CGDirectDisplayID) -> [WorkspaceWindowTarget] {
+        guard AXIsProcessTrusted(), displayID != CGMainDisplayID(), CGDisplayIsActive(displayID) != 0 else { return [] }
+        let bounds = CGDisplayBounds(displayID)
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        var windowsByPID: [pid_t: [AXUIElement]] = [:]
+        var targets: [WorkspaceWindowTarget] = []
+        for info in list {
+            guard info[kCGWindowLayer as String] as? Int == 0,
+                  (info[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+                  let data = info[kCGWindowBounds as String] as? [String: Any],
+                  let frame = CGRect(dictionaryRepresentation: data as CFDictionary),
+                  isWorkspaceWindowFrame(frame, in: bounds),
+                  let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+                  pid != getpid(), let app = NSRunningApplication(processIdentifier: pid),
+                  app.activationPolicy == .regular,
+                  app.bundleIdentifier != "com.kozono.loupe.host",
+                  app.bundleIdentifier != "com.kozono.loupe.demo" else { continue }
+            if windowsByPID[pid] == nil {
+                let element = AXUIElementCreateApplication(pid)
+                AXUIElementSetMessagingTimeout(element, 0.25)
+                windowsByPID[pid] = axValue(element, kAXWindowsAttribute) as? [AXUIElement] ?? []
+            }
+            // Match the visible WindowServer rectangle to a live AX window;
+            // never substitute another window from the same app on the main screen.
+            let title = info[kCGWindowName as String] as? String
+            let matches = windowsByPID[pid]?.filter { window in
+                guard axValue(window, kAXMinimizedAttribute) as? Bool != true,
+                      let ax = axFrame(window) else { return false }
+                if let title, !title.isEmpty, axValue(window, kAXTitleAttribute) as? String != title { return false }
+                return abs(ax.minX - frame.minX) < 3 && abs(ax.minY - frame.minY) < 3
+                    && abs(ax.width - frame.width) < 3 && abs(ax.height - frame.height) < 3
+            } ?? []
+            // An ambiguous or inaccessible top window blocks the action;
+            // don't fall through and minimize a window hidden underneath it.
+            guard matches.count == 1, let window = matches.first else { break }
+            let target = WorkspaceWindowTarget(application: app, window: window, displayID: displayID)
+            guard (try? target.validate()) != nil else { break }
+            targets.append(target)
+        }
+        return targets
+    }
+
+    static func captureVisible(on displayID: CGDirectDisplayID) throws -> WorkspaceWindowTarget {
+        guard AXIsProcessTrusted() else { throw desktopError("请为掌桌开启辅助功能权限。") }
+        guard let target = visibleTargets(on: displayID).first else {
+            throw desktopError("工作区没有可最小化的窗口")
+        }
+        return target
+    }
+
+    func validate(allowMinimized: Bool = false) throws {
         guard !application.isTerminated, CGDisplayIsActive(displayID) != 0,
               displayID != CGMainDisplayID(),
               axValue(window, kAXRoleAttribute) as? String == kAXWindowRole,
-              axValue(window, kAXMinimizedAttribute) as? Bool != true,
+              (allowMinimized || axValue(window, kAXMinimizedAttribute) as? Bool != true),
               let frame = axFrame(window), isWorkspaceWindowFrame(frame, in: CGDisplayBounds(displayID)) else {
             throw desktopError("请先点一下工作区里的窗口；当前窗口不在工作区")
         }
