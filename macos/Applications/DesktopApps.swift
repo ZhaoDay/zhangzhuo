@@ -457,8 +457,7 @@ func placeApplication(_ app: NSRunningApplication, on bounds: CGRect, bottomInse
                    isWorkspaceWindowFrame(frame, in: bounds) {
                     // Minimum-size constraints are valid; never enter a system
                     // full-screen Space to try to bypass an app's window limits.
-                    app.activate(options: [])
-                    AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+                    try await activateWorkspaceWindow(app, window: window, on: bounds)
                     return window
                 }
             }
@@ -481,8 +480,7 @@ func presentWorkspaceApplication(_ app: NSRunningApplication, on bounds: CGRect,
             try await Task.sleep(nanoseconds: 250_000_000)
         }
         try Task.checkCancellation()
-        app.activate(options: [])
-        AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+        try await activateWorkspaceWindow(app, window: window, on: bounds)
         return window
     }
     return try await placeApplication(app, on: bounds, bottomInset: bottomInset, preferredWindow: selected)

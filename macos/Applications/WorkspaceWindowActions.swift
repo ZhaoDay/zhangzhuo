@@ -103,35 +103,10 @@ final class WorkspaceWindowActions {
                 try Task.checkCancellation()
                 guard displayID() == id else { return }
                 try previous.validate()
-                // Select the workspace document before asynchronous activation
-                // can restore this app's main-screen sibling instead.
-                AXUIElementSetAttributeValue(previous.window, kAXMainAttribute as CFString, kCFBooleanTrue)
-                guard previous.application.activate(options: []) else {
-                    throw desktopError("暂时无法切换到上一个应用")
-                }
-                for _ in 0..<20 {
-                    try await Task.sleep(nanoseconds: 50_000_000)
-                    if NSWorkspace.shared.frontmostApplication?.processIdentifier == previous.application.processIdentifier { break }
-                }
+                try await activateWorkspaceWindow(previous.application, window: previous.window, on: CGDisplayBounds(id))
                 try Task.checkCancellation()
-                guard displayID() == id,
-                      NSWorkspace.shared.frontmostApplication?.processIdentifier == previous.application.processIdentifier else {
-                    throw desktopError("应用没有完成切换，请重试")
-                }
+                guard displayID() == id else { return }
                 try previous.validate()
-                guard AXUIElementPerformAction(previous.window, kAXRaiseAction as CFString) == .success else {
-                    throw desktopError("暂时无法切换到上一个应用")
-                }
-                var presented = false
-                for _ in 0..<10 {
-                    try await Task.sleep(nanoseconds: 50_000_000)
-                    try Task.checkCancellation()
-                    guard displayID() == id else { return }
-                    if let visible = try? WorkspaceWindowTarget.captureVisible(on: id),
-                       visible.application.processIdentifier == previous.application.processIdentifier,
-                       CFEqual(visible.window, previous.window) { presented = true; break }
-                }
-                guard presented else { throw desktopError("上一个应用未显示在工作区，请重试") }
                 remember(previous)
                 launcher.setStatus("已切换到 \(previous.application.localizedName ?? "上一个应用")")
             } catch {

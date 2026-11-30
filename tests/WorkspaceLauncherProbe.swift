@@ -376,6 +376,16 @@ final class WorkspaceLauncherProbe: NSObject, NSApplicationDelegate {
             let siblingFrame = axFrame(sibling)
             let cursor = CGEvent(source: nil)?.location
             let frames = [axFrame(first.window), axFrame(second.window)]
+            checks["workspaceActionsRunWithHostInBackground"] = !NSApp.isActive && NSWorkspace.shared.frontmostApplication?.processIdentifier != getpid()
+            _ = try await presentWorkspaceApplication(first.application, on: CGDisplayBounds(id),
+                bottomInset: WorkspaceLauncher.applicationBottomInset, preferredWindow: first.window)
+            checks["openingExistingWorkspaceAppBringsItAboveOtherApp"] = topPID() == first.application.processIdentifier && NSWorkspace.shared.frontmostApplication?.processIdentifier == first.application.processIdentifier
+            actions.remember(first)
+            _ = try await presentWorkspaceApplication(second.application, on: CGDisplayBounds(id),
+                bottomInset: WorkspaceLauncher.applicationBottomInset, preferredWindow: second.window)
+            checks["openingSecondWorkspaceAppBringsItAboveFirst"] = topPID() == second.application.processIdentifier && NSWorkspace.shared.frontmostApplication?.processIdentifier == second.application.processIdentifier
+            checks["openingExistingWorkspaceAppsPreservesFrames"] = frames == [axFrame(first.window), axFrame(second.window)]
+            actions.remember(second)
             launcher.onSwitchPreviousApplication = { [weak self] in
                 self?.result["fixtureSwitchButtonInvocations"] = (self?.result["fixtureSwitchButtonInvocations"] as? Int ?? 0) + 1
                 actions.switchToPreviousApplication()
@@ -425,6 +435,12 @@ final class WorkspaceLauncherProbe: NSObject, NSApplicationDelegate {
             await pause(650)
             checks["staleTargetOperationRejected"] = !actions.perform(.minimize, target: first)
             checks["staleTargetFailureKeepsMenuCollapsed"] = !launcher.isExpanded && launcher.snapshot()["feedbackVisible"] as? Bool == true
+            let returnedFrame = axFrame(first.window)
+            do {
+                try await activateWorkspaceWindow(first.application, window: first.window, on: CGDisplayBounds(id))
+                checks["activationRejectsWindowMovedToMain"] = false
+            } catch { checks["activationRejectsWindowMovedToMain"] = true }
+            checks["failedActivationPreservesMainWindow"] = axFrame(first.window) == returnedFrame && axValue(first.window, kAXMinimizedAttribute) as? Bool != true
             let before = topPID()
             try await clickBar("切换")
             await pause(350)
