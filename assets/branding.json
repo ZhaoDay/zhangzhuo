@@ -1,0 +1,8 @@
+{
+  "displayName": "掌桌",
+  "subtitle": "手机上的 Mac 工作区",
+  "bundleIdentifier": "com.kozono.loupe.host",
+  "executableName": "Loupe",
+  "version": "0.4.0",
+  "build": "21"
+}

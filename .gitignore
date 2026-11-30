@@ -1,0 +1,15 @@
+/build/
+/output/
+*.o
+*.apk
+*.log
+.DS_Store
+.codex/
+.ai-tracks/
+/docs/validation/
+/docs/migration-*.md
+/docs/product-review-*.md
+/docs/project-audit-*.json
+*.app/
+*.dmg
+*.zip

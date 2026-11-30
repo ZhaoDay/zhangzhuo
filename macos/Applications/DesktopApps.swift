@@ -1,0 +1,447 @@
+import AppKit
+import ApplicationServices
+
+/// Preview clicks use the real WindowServer path; text stays with the remote
+/// app even when the local input field becomes key. Demo events remain isolated.
+final class DesktopInputRouter: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "loupe.desktop.control")
+    private let lock = NSLock()
+    private var demo = true
+    private var targetPID: pid_t?
+    private var targetWindowID: Int?
+    private var bounds = CGRect.zero
+
+    func configure(demo: Bool, pid: pid_t?, windowID: Int?, bounds: CGRect) {
+        lock.lock()
+        self.demo = demo; targetPID = pid; targetWindowID = windowID; self.bounds = bounds
+        lock.unlock()
+    }
+
+    func handle(_ kind: UInt8, _ data: Data) {
+        queue.async { [self] in
+            lock.lock()
+            let isolated = demo, pid = targetPID, windowID = targetWindowID, area = bounds
+            lock.unlock()
+            switch kind {
+            case 1, 2:
+                guard data.count == 4 else { return }
+                let x = Int(data[0]) << 8 | Int(data[1]), y = Int(data[2]) << 8 | Int(data[3])
+                guard x < Int(area.width), y < Int(area.height) else { return }
+                let localPointer = isolated ? nil : CGEvent(source: nil)?.location
+                if !isolated, kind == 2, let pid {
+                    NSRunningApplication(processIdentifier: pid)?.activate(options: [])
+                    Thread.sleep(forTimeInterval: 0.04)
+                }
+                postMouse(x: area.minX + Double(x), y: area.minY + Double(y), click: kind == 2,
+                    targetPID: isolated ? pid : nil, targetWindowID: isolated ? windowID : nil)
+                if let localPointer { CGWarpMouseCursorPosition(localPointer) }
+                if !isolated, kind == 2 {
+                    Thread.sleep(forTimeInterval: 0.08)
+                    if let app = NSWorkspace.shared.frontmostApplication,
+                       app.processIdentifier != getpid(), app.bundleIdentifier != "com.kozono.loupe.demo" {
+                        lock.lock(); targetPID = app.processIdentifier; lock.unlock()
+                    }
+                }
+            case 3:
+                guard let pid, let text = String(data: data, encoding: .utf8) else { return }
+                if !isolated {
+                    NSRunningApplication(processIdentifier: pid)?.activate(options: [])
+                    Thread.sleep(forTimeInterval: 0.04)
+                }
+                postText(text, targetPID: pid)
+            case 4:
+                guard let action = data.first, let pid else { return }
+                if !isolated {
+                    NSRunningApplication(processIdentifier: pid)?.activate(options: [])
+                    Thread.sleep(forTimeInterval: 0.04)
+                }
+                if !isolated, (action == 16 || action == 17 || action == 18), performAppZoomShortcut(action, targetPID: pid) {
+                    return
+                }
+                postAction(action, targetPID: pid)
+            default: break
+            }
+        }
+    }
+
+    private var homeRequest = UUID()
+
+    func dockIsOnMainDisplay(_ bounds: CGRect) -> Bool {
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first else { return false }
+        let dock = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(dock, 0.05)
+        func find(_ element: AXUIElement, depth: Int = 0) -> Bool {
+            guard depth < 8 else { return false }
+            if axValue(element, kAXRoleAttribute) as? String == kAXListRole,
+               let frame = axFrame(element), bounds.contains(CGPoint(x: frame.midX, y: frame.midY)) { return true }
+            return ((axValue(element, kAXChildrenAttribute) as? [AXUIElement]) ?? []).contains { find($0, depth: depth + 1) }
+        }
+        return find(dock)
+    }
+
+    func returnToMainDisplay(forceEdgeRecall: Bool = false) {
+        queue.async { [self] in
+            homeRequest = UUID()
+            let request = homeRequest
+            let bounds = CGDisplayBounds(CGMainDisplayID())
+            let center = CGPoint(x: bounds.midX, y: bounds.midY)
+            if !forceEdgeRecall, dockIsOnMainDisplay(bounds) { CGWarpMouseCursorPosition(center); return }
+            let point = CGPoint(x: bounds.midX, y: bounds.maxY - 1)
+            CGWarpMouseCursorPosition(point)
+            let event = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
+                mouseCursorPosition: point, mouseButton: .left)
+            event?.setIntegerValueField(.mouseEventDeltaY, value: 12)
+            event?.post(tap: .cghidEventTap)
+            // Any mouse movement cancels the edge dwell. Never blindly send
+            // fixed-position events or move the pointer back after the user moves.
+            func finish(_ remaining: Int) {
+                queue.asyncAfter(deadline: .now() + 0.12) { [self] in
+                    guard homeRequest == request, let cursor = CGEvent(source: nil)?.location,
+                          abs(cursor.x - point.x) < 2, abs(cursor.y - point.y) < 2 else { return }
+                    let dockReturned = dockIsOnMainDisplay(bounds)
+                    guard let current = CGEvent(source: nil)?.location,
+                          abs(current.x - point.x) < 2, abs(current.y - point.y) < 2 else { return }
+                    if dockReturned || remaining == 0 { CGWarpMouseCursorPosition(center) }
+                    else {
+                        event?.post(tap: .cghidEventTap)
+                        finish(remaining - 1)
+                    }
+                }
+            }
+            finish(12)
+        }
+    }
+}
+
+struct DesktopApplication: Sendable {
+    let url: URL
+    let name: String
+
+    static func installed() -> [DesktopApplication] {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let directories = [URL(fileURLWithPath: "/Applications"), home.appendingPathComponent("Applications"),
+            URL(fileURLWithPath: "/System/Applications"), URL(fileURLWithPath: "/System/Applications/Utilities"),
+            URL(fileURLWithPath: "/Applications/Utilities")]
+        var entries: [String: DesktopApplication] = [:]
+        for directory in directories {
+            for url in (try? FileManager.default.contentsOfDirectory(at: directory,
+                includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? [] where url.pathExtension == "app" {
+                guard let bundle = Bundle(url: url), let executable = bundle.executableURL,
+                      FileManager.default.isExecutableFile(atPath: executable.path),
+                      bundle.bundleIdentifier != "com.kozono.loupe.host",
+                      bundle.bundleIdentifier != "com.kozono.loupe.demo" else { continue }
+                let name = (bundle.localizedInfoDictionary?["CFBundleDisplayName"] as? String)
+                    ?? (bundle.localizedInfoDictionary?["CFBundleName"] as? String)
+                    ?? FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
+                entries[url.path] = DesktopApplication(url: url, name: name)
+            }
+        }
+        return entries.values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+}
+
+func axValue(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
+    var value: CFTypeRef?
+    return AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success ? value : nil
+}
+
+/// Invoke the App's Command +/−/0 menu equivalent. AppKit can ignore a keyboard
+/// event posted directly to a PID even while that App owns keyboard focus.
+func performAppZoomShortcut(_ action: UInt8, targetPID: pid_t) -> Bool {
+    let app = AXUIElementCreateApplication(targetPID)
+    AXUIElementSetMessagingTimeout(app, 0.15)
+    guard let menu = axValue(app, kAXMenuBarAttribute) else { return false }
+    let characters: Set<String>
+    switch action {
+    case 16: characters = ["+", "="]
+    case 17: characters = ["-", "−"]
+    case 18: characters = ["0"]
+    default: return false
+    }
+    func find(_ element: AXUIElement, depth: Int = 0) -> AXUIElement? {
+        guard depth < 12 else { return nil }
+        if let character = axValue(element, kAXMenuItemCmdCharAttribute) as? String,
+           characters.contains(character),
+           let modifiers = axValue(element, kAXMenuItemCmdModifiersAttribute) as? NSNumber,
+           (modifiers.intValue == 0 || (action != 18 && modifiers.intValue == 1)),
+           axValue(element, kAXEnabledAttribute) as? Bool == true {
+            return element
+        }
+        for child in (axValue(element, kAXChildrenAttribute) as? [AXUIElement]) ?? [] {
+            if let match = find(child, depth: depth + 1) { return match }
+        }
+        return nil
+    }
+    guard let item = find(menu as! AXUIElement) else { return false }
+    return AXUIElementPerformAction(item, kAXPressAction as CFString) == .success
+}
+
+func axWindow(pid: pid_t) -> AXUIElement? {
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(app, 0.25)
+    if let value = axValue(app, kAXFocusedWindowAttribute) { return (value as! AXUIElement) }
+    return (axValue(app, kAXWindowsAttribute) as? [AXUIElement])?.first
+}
+
+func axFrame(_ element: AXUIElement) -> CGRect? {
+    guard let position = axValue(element, kAXPositionAttribute), CFGetTypeID(position) == AXValueGetTypeID(),
+          let size = axValue(element, kAXSizeAttribute), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
+    var point = CGPoint.zero, dimensions = CGSize.zero
+    guard AXValueGetValue(position as! AXValue, .cgPoint, &point),
+          AXValueGetValue(size as! AXValue, .cgSize, &dimensions) else { return nil }
+    return CGRect(origin: point, size: dimensions)
+}
+
+func isWorkspaceWindowFrame(_ frame: CGRect, in bounds: CGRect) -> Bool {
+    guard frame.width > 80, frame.height > 80,
+          bounds.contains(CGPoint(x: frame.minX + 40, y: frame.minY + 40)) else { return false }
+    let intersection = frame.intersection(bounds)
+    return !intersection.isNull && intersection.width * intersection.height >=
+        min(frame.width, bounds.width) * min(frame.height, bounds.height) * 0.5
+}
+
+/// Pick once, before activation or reopening changes the app's focused window.
+func axApplicationWindow(pid: pid_t, workspaceBounds: CGRect? = nil) -> AXUIElement? {
+    if let workspaceBounds, let existing = axWorkspaceWindow(pid: pid, on: workspaceBounds) { return existing }
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(app, 0.25)
+    func usable(_ value: CFTypeRef?) -> AXUIElement? {
+        guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        let window = value as! AXUIElement
+        guard axValue(window, kAXRoleAttribute) as? String == kAXWindowRole,
+              let frame = axFrame(window), frame.width > 80, frame.height > 80 else { return nil }
+        return window
+    }
+    if let focused = usable(axValue(app, kAXFocusedWindowAttribute)) { return focused }
+    if let main = usable(axValue(app, kAXMainWindowAttribute)) { return main }
+    return ((axValue(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []).compactMap { usable($0) }.first
+}
+
+enum WorkspaceWindowOperation { case minimize, close, quit }
+
+/// A captured window, rather than an application name or the last app opened.
+/// Revalidate its display before operating, including after menu tracking.
+@MainActor
+struct WorkspaceWindowTarget {
+    let application: NSRunningApplication
+    let window: AXUIElement
+    let displayID: CGDirectDisplayID
+
+    static func capture(on displayID: CGDirectDisplayID) throws -> WorkspaceWindowTarget {
+        guard AXIsProcessTrusted() else { throw desktopError("请为掌桌开启辅助功能权限。") }
+        guard CGDisplayIsActive(displayID) != 0, displayID != CGMainDisplayID(),
+              let app = NSWorkspace.shared.frontmostApplication,
+              app.processIdentifier != getpid(), app.activationPolicy == .regular,
+              app.bundleIdentifier != "com.kozono.loupe.host",
+              app.bundleIdentifier != "com.kozono.loupe.demo" else {
+            throw desktopError("请先点一下工作区里要操作的 App")
+        }
+        let element = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(element, 0.25)
+        guard let focused = axValue(element, kAXFocusedWindowAttribute),
+              CFGetTypeID(focused) == AXUIElementGetTypeID() else {
+            throw desktopError("当前 App 没有可操作的窗口")
+        }
+        let target = WorkspaceWindowTarget(application: app, window: focused as! AXUIElement, displayID: displayID)
+        try target.validate()
+        return target
+    }
+
+    func validate() throws {
+        guard !application.isTerminated, CGDisplayIsActive(displayID) != 0,
+              displayID != CGMainDisplayID(),
+              axValue(window, kAXRoleAttribute) as? String == kAXWindowRole,
+              axValue(window, kAXMinimizedAttribute) as? Bool != true,
+              let frame = axFrame(window), isWorkspaceWindowFrame(frame, in: CGDisplayBounds(displayID)) else {
+            throw desktopError("请先点一下工作区里的窗口；当前窗口不在工作区")
+        }
+    }
+
+    func perform(_ operation: WorkspaceWindowOperation) throws {
+        try validate()
+        switch operation {
+        case .minimize:
+            guard AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanTrue) == .success else {
+                throw desktopError("这个窗口不支持最小化")
+            }
+        case .close:
+            guard let button = axValue(window, kAXCloseButtonAttribute),
+                  CFGetTypeID(button) == AXUIElementGetTypeID(),
+                  axValue(button as! AXUIElement, kAXEnabledAttribute) as? Bool != false,
+                  AXUIElementPerformAction(button as! AXUIElement, kAXPressAction as CFString) == .success else {
+                throw desktopError("这个窗口不支持关闭")
+            }
+        case .quit:
+            guard application.terminate() else { throw desktopError("App 没有接受退出请求，请在 App 内退出") }
+        }
+    }
+
+    func sendToMainDisplay() async throws {
+        try validate()
+        try Task.checkCancellation()
+        let mainID = CGMainDisplayID()
+        guard let screen = NSScreen.screens.first(where: {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == mainID
+        }), let original = axFrame(window) else { throw desktopError("暂时无法取得主屏或窗口位置") }
+        guard axValue(window, "AXFullScreen") as? Bool != true else {
+            throw desktopError("请先退出 App 的系统全屏，再送回主屏")
+        }
+        let main = CGDisplayBounds(mainID)
+        let visible = screen.visibleFrame
+        let area = CGRect(x: main.minX + visible.minX - screen.frame.minX,
+            y: main.minY + screen.frame.maxY - visible.maxY,
+            width: visible.width, height: visible.height).insetBy(dx: 12, dy: 12)
+        guard area.width > 80, area.height > 80 else { throw desktopError("主屏可用区域太小") }
+        func centeredPosition(for size: CGSize) -> CGPoint {
+            CGPoint(x: area.midX - min(size.width, area.width) / 2,
+                y: area.midY - min(size.height, area.height) / 2)
+        }
+        func move(_ position: CGPoint) throws {
+            var point = position
+            guard let value = AXValueCreate(.cgPoint, &point),
+                  AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, value) == .success else {
+                throw desktopError("这个窗口暂时无法送回主屏")
+            }
+        }
+        var size = CGSize(width: min(original.width, area.width), height: min(original.height, area.height))
+        // Move before resizing: apps may constrain size on their previous screen.
+        try move(centeredPosition(for: size))
+        try await Task.sleep(nanoseconds: 100_000_000)
+        if size != original.size, let value = AXValueCreate(.cgSize, &size) {
+            // Non-resizable windows still return with their title bar reachable.
+            AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, value)
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        try Task.checkCancellation()
+        guard !application.isTerminated, CGMainDisplayID() == mainID,
+              let frame = axFrame(window) else { throw desktopError("窗口或主屏已发生变化，请重试") }
+        let position = centeredPosition(for: frame.size)
+        try move(position)
+        try await Task.sleep(nanoseconds: 180_000_000)
+        guard let result = axFrame(window),
+              abs(result.minX - position.x) < 8, abs(result.minY - position.y) < 8,
+              area.contains(CGPoint(x: result.minX + 40, y: result.minY + 20)) else {
+            throw desktopError("App 未接受窗口位置，请稍后重试")
+        }
+    }
+}
+
+func axWorkspaceWindow(pid: pid_t, on bounds: CGRect) -> AXUIElement? {
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(app, 0.25)
+    let windows = (axValue(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+    func isInWorkspace(_ window: AXUIElement) -> Bool {
+        guard let frame = axFrame(window) else { return false }
+        return isWorkspaceWindowFrame(frame, in: bounds)
+    }
+    if let focused = axValue(app, kAXFocusedWindowAttribute), CFGetTypeID(focused) == AXUIElementGetTypeID(),
+       isInWorkspace(focused as! AXUIElement) { return (focused as! AXUIElement) }
+    return windows.first(where: isInWorkspace)
+}
+
+@MainActor
+func placeApplication(_ app: NSRunningApplication, on bounds: CGRect, bottomInset: CGFloat = 0,
+                      preferredWindow: AXUIElement? = nil) async throws -> AXUIElement {
+    guard AXIsProcessTrusted() else { throw desktopError("请在系统设置中为掌桌开启辅助功能权限。") }
+    var selected = preferredWindow ?? axApplicationWindow(pid: app.processIdentifier, workspaceBounds: bounds)
+    for _ in 0..<20 where selected == nil {
+        try Task.checkCancellation()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        selected = axApplicationWindow(pid: app.processIdentifier, workspaceBounds: bounds)
+    }
+    guard let window = selected else { throw desktopError("应用没有可移入工作区的窗口；请先打开一个窗口再重试。") }
+    if axValue(window, kAXMinimizedAttribute) as? Bool == true {
+        guard AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse) == .success else {
+            throw desktopError("这个窗口无法从最小化恢复")
+        }
+        try await Task.sleep(nanoseconds: 250_000_000)
+    }
+    if axValue(window, "AXFullScreen") as? Bool == true {
+        guard AXUIElementSetAttributeValue(window, "AXFullScreen" as CFString, kCFBooleanFalse) == .success else {
+            throw desktopError("请先退出 App 的系统全屏，再移入工作区")
+        }
+        for _ in 0..<25 {
+            try Task.checkCancellation()
+            try await Task.sleep(nanoseconds: 100_000_000)
+            if axValue(window, "AXFullScreen") as? Bool != true { break }
+        }
+        guard axValue(window, "AXFullScreen") as? Bool != true else {
+            throw desktopError("App 尚未退出系统全屏，请稍后再试")
+        }
+        try await Task.sleep(nanoseconds: 300_000_000)
+    }
+    let target = CGRect(x: bounds.minX + 12, y: bounds.minY + 30,
+        width: bounds.width - 24, height: bounds.height - 42 - bottomInset)
+    for attempt in 0..<3 {
+        try Task.checkCancellation()
+        do {
+            var size = target.size, position = target.origin
+            // Move first. AppKit can constrain resizing on the original screen.
+            if let value = AXValueCreate(.cgPoint, &position) {
+                AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, value)
+            }
+            try await Task.sleep(nanoseconds: 100_000_000)
+            let sizeResult = AXValueCreate(.cgSize, &size).map {
+                AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, $0)
+            }
+            try await Task.sleep(nanoseconds: 80_000_000)
+            let positionResult = AXValueCreate(.cgPoint, &position).map {
+                AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, $0)
+            }
+            try await Task.sleep(nanoseconds: 200_000_000)
+            if let frame = axFrame(window) {
+                print("desktop placement \(attempt): size=\(sizeResult?.rawValue ?? -1) position=\(positionResult?.rawValue ?? -1) frame=\(frame)")
+                if abs(frame.minX - target.minX) < 8, abs(frame.minY - target.minY) < 8,
+                   isWorkspaceWindowFrame(frame, in: bounds) {
+                    // Minimum-size constraints are valid; never enter a system
+                    // full-screen Space to try to bypass an app's window limits.
+                    app.activate(options: [])
+                    AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+                    return window
+                }
+            }
+        }
+        try await Task.sleep(nanoseconds: 150_000_000)
+    }
+    throw desktopError("应用没有可移入小屏的窗口；可先在主屏打开一个窗口再重试。")
+}
+
+@MainActor
+func presentWorkspaceApplication(_ app: NSRunningApplication, on bounds: CGRect, bottomInset: CGFloat,
+                                 preferredWindow: AXUIElement? = nil) async throws -> AXUIElement {
+    let selected = preferredWindow ?? axApplicationWindow(pid: app.processIdentifier, workspaceBounds: bounds)
+    if let window = selected, let frame = axFrame(window), isWorkspaceWindowFrame(frame, in: bounds),
+       axValue(window, "AXFullScreen") as? Bool != true {
+        if axValue(window, kAXMinimizedAttribute) as? Bool == true {
+            guard AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse) == .success else {
+                throw desktopError("这个窗口无法从最小化恢复")
+            }
+            try await Task.sleep(nanoseconds: 250_000_000)
+        }
+        try Task.checkCancellation()
+        app.activate(options: [])
+        AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+        return window
+    }
+    return try await placeApplication(app, on: bounds, bottomInset: bottomInset, preferredWindow: selected)
+}
+
+func workspacePlacementMessage(_ window: AXUIElement, in bounds: CGRect, bottomInset: CGFloat) -> String {
+    if let frame = axFrame(window), frame.width > bounds.width - 24 + 8 || frame.height > bounds.height - 42 - bottomInset + 8 {
+        return "已移入工作区；App 的最小窗口尺寸较大，部分内容可能超出画面"
+    }
+    return "窗口已移入工作区，保留应用栏空间"
+}
+
+func desktopError(_ message: String) -> NSError {
+    NSError(domain: "loupe.desktop", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+}
+
+func axDescendant(_ element: AXUIElement, role: String, depth: Int = 0) -> AXUIElement? {
+    if axValue(element, kAXRoleAttribute) as? String == role { return element }
+    guard depth < 10 else { return nil }
+    for child in (axValue(element, kAXChildrenAttribute) as? [AXUIElement]) ?? [] {
+        if let result = axDescendant(child, role: role, depth: depth + 1) { return result }
+    }
+    return nil
+}
