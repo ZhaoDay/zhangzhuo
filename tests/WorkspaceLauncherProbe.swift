@@ -51,7 +51,7 @@ final class WorkspaceLauncherProbe: NSObject, NSApplicationDelegate {
         checks[name + "ButtonPositionsUnchanged"] = before.count == 3 && after.count == 3 && zip(before, after).allSatisfy { first, second in
             ["x", "y", "width", "height"].allSatisfy { first[$0] as? Double == second[$0] as? Double } && first["windowID"] as? Int == second["windowID"] as? Int
         }
-        checks[name + "OriginalControlsVisible"] = after.compactMap { $0["title"] as? String } == ["收起", "最小化", "切换"]
+        checks[name + "OriginalControlsVisible"] = after.compactMap { $0["title"] as? String } == ["收起", "切换", "最小化"]
         let panels = snapshot["panels"] as? [[String: Any]] ?? []
         checks[name + "TwoIndependentVisiblePanels"] = panels.count == 2 && panels.allSatisfy { $0["visible"] as? Bool == true } && Set(panels.compactMap { $0["windowID"] as? Int }).count == 2
         let bar = NSRectFromString(snapshot["barFrame"] as? String ?? "")
@@ -332,7 +332,9 @@ final class WorkspaceLauncherProbe: NSObject, NSApplicationDelegate {
             return condition()
         }
         func start(_ name: String) async throws -> WorkspaceWindowTarget {
-            let fixture = try await openFixture(path: fixturePath, arguments: [String(id), directory.appendingPathComponent(name + ".json").path, "--main-window"])
+            var arguments = [String(id), directory.appendingPathComponent(name + ".json").path, "--main-window"]
+            if name == "switch-second" { arguments.append("--different-accessibility-title") }
+            let fixture = try await openFixture(path: fixturePath, arguments: arguments)
             fixtures.append(fixture)
             guard await wait({ NSWorkspace.shared.frontmostApplication?.processIdentifier == fixture.processIdentifier &&
                 (try? WorkspaceWindowTarget.captureVisible(on: id))?.application.processIdentifier == fixture.processIdentifier }) else {
@@ -357,6 +359,20 @@ final class WorkspaceLauncherProbe: NSObject, NSApplicationDelegate {
             guard let sibling = (axValue(secondElement, kAXWindowsAttribute) as? [AXUIElement])?.first(where: {
                 axFrame($0).map { !isWorkspaceWindowFrame($0, in: CGDisplayBounds(id)) } == true
             }) else { throw desktopError("切换测试缺少主屏同应用窗口") }
+            let cgWindows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+            let visibleInfo = cgWindows.first { info in
+                guard info[kCGWindowOwnerPID as String] as? pid_t == second.application.processIdentifier,
+                      let data = info[kCGWindowBounds as String] as? [String: Any],
+                      let frame = CGRect(dictionaryRepresentation: data as CFDictionary) else { return false }
+                return isWorkspaceWindowFrame(frame, in: CGDisplayBounds(id))
+            }
+            checks["fixtureHasDifferentWindowServerAndAXTitles"] = visibleInfo?[kCGWindowName as String] as? String != axValue(second.window, kAXTitleAttribute) as? String
+            if let frame = axFrame(second.window) {
+                let windows = [second.window, sibling]
+                checks["uniqueFrameMatchesDifferentTitle"] = axWindowMatchingVisibleFrame(frame, title: "不同的浏览器标题", windows: windows).map { CFEqual($0, second.window) } == true
+                checks["uniqueFrameMatchesMissingTitle"] = axWindowMatchingVisibleFrame(frame, title: nil, windows: windows).map { CFEqual($0, second.window) } == true
+                checks["wrongFrameDoesNotMatchByTitle"] = axWindowMatchingVisibleFrame(frame.offsetBy(dx: 20, dy: 0), title: axValue(second.window, kAXTitleAttribute) as? String, windows: windows) == nil
+            }
             let siblingFrame = axFrame(sibling)
             let cursor = CGEvent(source: nil)?.location
             let frames = [axFrame(first.window), axFrame(second.window)]
@@ -499,7 +515,7 @@ final class WorkspaceLauncherProbe: NSObject, NSApplicationDelegate {
         checks["collapseRestoresApplicationLabel"] = (launcher.snapshot()["barButtons"] as? [[String: Any]])?.first?["title"] as? String == "应用"
         if let toggle = (initial["barButtons"] as? [[String: Any]])?.first { await click(toggle) }
         checks["samePositionThirdClickExpands"] = launcher.isExpanded
-        checks["compactHasThreeControls"] = (initial["buttons"] as? [[String: Any]])?.compactMap { $0["title"] as? String } == ["应用", "最小化", "切换"]
+        checks["compactHasThreeControls"] = (initial["buttons"] as? [[String: Any]])?.compactMap { $0["title"] as? String } == ["应用", "切换", "最小化"]
         if let buttons = launcher.snapshot()["buttons"] as? [[String: Any]] {
             for title in ["⌘＋", "⌘－", "⌘0 还原"] {
                 if let button = buttons.first(where: { $0["title"] as? String == title }) { await click(button) }

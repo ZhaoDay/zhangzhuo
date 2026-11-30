@@ -219,6 +219,23 @@ func axApplicationWindow(pid: pid_t, workspaceBounds: CGRect? = nil) -> AXUIElem
 
 enum WorkspaceWindowOperation { case minimize, close, quit }
 
+/// WindowServer and AX can publish different titles for the same browser window.
+/// Geometry within the owning process identifies a unique window; titles only
+/// resolve multiple windows sharing that rectangle.
+func axWindowMatchingVisibleFrame(_ frame: CGRect, title: String?, windows: [AXUIElement]) -> AXUIElement? {
+    let matches = windows.filter { window in
+        guard axValue(window, kAXRoleAttribute) as? String == kAXWindowRole,
+              axValue(window, kAXMinimizedAttribute) as? Bool != true,
+              let ax = axFrame(window) else { return false }
+        return abs(ax.minX - frame.minX) < 3 && abs(ax.minY - frame.minY) < 3
+            && abs(ax.width - frame.width) < 3 && abs(ax.height - frame.height) < 3
+    }
+    if matches.count == 1 { return matches.first }
+    guard let title, !title.isEmpty else { return nil }
+    let titled = matches.filter { axValue($0, kAXTitleAttribute) as? String == title }
+    return titled.count == 1 ? titled.first : nil
+}
+
 /// A captured window, rather than an application name or the last app opened.
 /// Revalidate its display before operating, including after menu tracking.
 @MainActor
@@ -273,17 +290,10 @@ struct WorkspaceWindowTarget {
             }
             // Match the visible WindowServer rectangle to a live AX window;
             // never substitute another window from the same app on the main screen.
-            let title = info[kCGWindowName as String] as? String
-            let matches = windowsByPID[pid]?.filter { window in
-                guard axValue(window, kAXMinimizedAttribute) as? Bool != true,
-                      let ax = axFrame(window) else { return false }
-                if let title, !title.isEmpty, axValue(window, kAXTitleAttribute) as? String != title { return false }
-                return abs(ax.minX - frame.minX) < 3 && abs(ax.minY - frame.minY) < 3
-                    && abs(ax.width - frame.width) < 3 && abs(ax.height - frame.height) < 3
-            } ?? []
             // An ambiguous or inaccessible top window blocks the action;
             // don't fall through and minimize a window hidden underneath it.
-            guard matches.count == 1, let window = matches.first else { break }
+            guard let window = axWindowMatchingVisibleFrame(frame,
+                title: info[kCGWindowName as String] as? String, windows: windowsByPID[pid] ?? []) else { break }
             let target = WorkspaceWindowTarget(application: app, window: window, displayID: displayID)
             guard (try? target.validate()) != nil else { break }
             targets.append(target)

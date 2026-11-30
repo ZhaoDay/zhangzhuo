@@ -3,6 +3,6 @@
   "subtitle": "手机上的 Mac 工作区",
   "bundleIdentifier": "com.kozono.loupe.host",
   "executableName": "Loupe",
-  "version": "0.4.1",
-  "build": "22"
+  "version": "0.4.2",
+  "build": "23"
 }

@@ -418,12 +418,12 @@ final class WorkspaceLauncher: NSObject, NSSearchFieldDelegate {
             let apps = button("应用", symbol: "square.grid.2x2", action: #selector(togglePressed))
             let divider = NSBox()
             divider.boxType = .separator
-            let minimize = button("最小化", action: #selector(minimizePressed))
             let switchDivider = NSBox()
             switchDivider.boxType = .separator
             let previous = button("切换", symbol: "arrow.left.arrow.right", action: #selector(switchPreviousPressed))
             previous.toolTip = "切回上一个工作区应用"
-            let compact = NSStackView(views: [apps, divider, minimize, switchDivider, previous])
+            let minimize = button("最小化", action: #selector(minimizePressed))
+            let compact = NSStackView(views: [apps, divider, previous, switchDivider, minimize])
             for view in compact.arrangedSubviews { view.translatesAutoresizingMaskIntoConstraints = false }
             compact.orientation = .horizontal
             compact.alignment = .centerY
