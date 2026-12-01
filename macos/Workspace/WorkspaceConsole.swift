@@ -263,7 +263,8 @@ extension WorkspaceController {
         addConsoleCard(consoleCard("权限与帮助", views: [accessibilityStatus, capturePermissionStatus,
             consoleRow([consoleAction("刷新状态", action: #selector(refreshPermissionStatus)),
                 consoleAction("打开系统设置", action: #selector(openSystemSettings))], equal: true),
-            consoleHelp("1. 启用工作区并选择比例。\n2. 在远控应用中选择 Zhangzhuo Workspace。\n3. 用底栏打开应用和控制窗口。\n节能模式只暂停本机预览；停用工作区会送回窗口并释放虚拟屏。")]), to: .settings)
+            consoleHelp("1. 启用工作区并选择比例。\n2. 在远控应用中选择 Zhangzhuo Workspace。\n3. 用底栏打开应用和控制窗口。\n节能模式只暂停本机预览；停用工作区会送回窗口并释放虚拟屏。"),
+            consoleRow([consoleAction("使用说明", action: #selector(openUsageGuide)), NSView()])]), to: .settings)
         refreshPermissionStatus()
     }
 
@@ -279,6 +280,7 @@ extension WorkspaceController {
         capturePermissionStatus.stringValue = "屏幕录制：" + (CGPreflightScreenCaptureAccess() ? "已允许" : "未允许，仅本机预览需要")
     }
     @objc func openProjectPage() { NSWorkspace.shared.open(URL(string: "https://github.com/ZhaoDay/zhangzhuo")!) }
+    @objc func openUsageGuide() { WorkspaceUsageGuide.shared.show() }
     @objc func openSystemSettings() {
         NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/System Settings.app"))
     }

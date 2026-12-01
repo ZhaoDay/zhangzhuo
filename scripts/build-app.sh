@@ -33,6 +33,7 @@ q=lambda s:json.dumps(s,ensure_ascii=False)
 PY
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp "$ROOT/docs/usage.md" "$APP/Contents/Resources/UsageGuide.md"
 clang -fobjc-arc -include "$BUILD/Branding.h" -c "$ROOT/macos/Workspace/VirtualDisplay.m" -o "$BUILD/VirtualDisplay.o"
 swift "$ROOT/assets/MakeIcon.swift" "$BUILD/AppIcon.iconset" "$APP/Contents/Resources/MenuBarIcon.png"
 iconutil -c icns "$BUILD/AppIcon.iconset" -o "$APP/Contents/Resources/AppIcon.icns"
