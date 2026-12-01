@@ -253,11 +253,12 @@ extension WorkspaceController {
             consoleHelp("控制台和工作区菜单统一切换，跟随系统会自动同步 Mac 外观。")]), to: .settings)
         let info = Bundle.main.infoDictionary ?? [:]
         let version = info["CFBundleShortVersionString"] as? String ?? "开发版"
+        let versionLabel = (info["ZhangzhuoReleaseTag"] as? String).map { $0 + " · 测试版" } ?? version
         let build = info["CFBundleVersion"] as? String ?? "—"
         accessibilityStatus.font = .systemFont(ofSize: 14); capturePermissionStatus.font = .systemFont(ofSize: 14)
         accessibilityStatus.identifier = NSUserInterfaceItemIdentifier("zhangzhuo-accessibility-status")
         capturePermissionStatus.identifier = NSUserInterfaceItemIdentifier("zhangzhuo-capture-permission-status")
-        addConsoleCard(consoleCard("关于掌桌", views: [consoleLabel("版本 \(version)（\(build)）", size: 14),
+        addConsoleCard(consoleCard("关于掌桌", views: [consoleLabel("版本 \(versionLabel)（\(build)）", size: 14),
             consoleHelp(AppBranding.subtitle + "。通过支持切换显示器的远控应用使用。"),
             consoleRow([consoleAction("GitHub 项目", action: #selector(openProjectPage)), NSView()])]), to: .settings)
         addConsoleCard(consoleCard("权限与帮助", views: [accessibilityStatus, capturePermissionStatus,

@@ -2,7 +2,15 @@
 
 随身 Mac。Mac 创建适合手机比例的虚拟屏，手机通过支持显示器切换的远控应用操作其中的 Mac 应用；掌桌提供应用选择、窗口控制和常用快捷键。
 
-需要 macOS 14 或更新版本，以及支持选择 Mac 显示器的远控应用。已实测 OPPO 互联和 iPhone 上 ToDesk 的显示器切换。无需掌桌专用的手机客户端。当前使用同一个 Mac 登录用户和输入会话。
+需要 M 系列 Mac、macOS 14 或更新版本，以及支持选择 Mac 显示器的远控应用。已实测 OPPO 互联和 iPhone 上 ToDesk 的显示器切换。无需掌桌专用的手机客户端。当前使用同一个 Mac 登录用户和输入会话。
+
+## 下载安装
+
+从 **[GitHub Releases 下载测试版 DMG](https://github.com/ZhaoDay/zhangzhuo/releases)**，打开后把“掌桌.app”拖入 Applications（应用程序）。当前仅提供 M 系列 Mac 版本，旧版 macOS 的兼容性仍在收集实机反馈。
+
+测试版尚未经过 Apple 公证。首次被拦截时，到 **系统设置 → 隐私与安全性 → 仍要打开**，确认后再打开掌桌。随后允许辅助功能；需要本机预览时，再允许屏幕录制。更新前先退出掌桌，用新版替换旧版；签名变化后可能需要重新授权权限。
+
+安装包内附有简短安装说明，完整操作见[使用说明](docs/usage.md)。
 
 ## 快速上手
 
@@ -36,7 +44,7 @@ scripts/install-app.sh
 open "$HOME/Applications/掌桌.app"
 ```
 
-需要 Xcode Command Line Tools、Python 3 和 rg。正式包只包含工作区代码，不包含旧远控服务器、Android工程或Demo helper。
+需要 Xcode Command Line Tools、Python 3 和 rg。构建固定为 arm64，Swift 和 Objective-C 均以 macOS 14 为最低目标。正式包只包含工作区代码，不包含旧远控服务器、Android工程或Demo helper。
 
 构建默认使用本机已有的“Loupe Dev”签名身份；没有该身份时使用 ad hoc 签名，也可自行指定：
 
@@ -53,6 +61,14 @@ scripts/build-app.sh --development
 ```
 
 开发包位于`build/development/掌桌 Dev.app`，额外编译专用窗口、Demo和Launcher/预览验收。验收方法见[开发验证](docs/development.md)。
+
+生成可下载的测试版安装包：
+
+```sh
+scripts/package-dmg.sh
+```
+
+脚本重新构建 `build/release/掌桌.app`，采用 ad hoc 签名，检查版本、架构、最低系统版本和包内内容，生成 DMG 与 SHA256 校验文件。输出位于 `output/releases/v0.6.0-beta.1/`，不会安装或替换本机应用。发布步骤见[测试版发布](docs/releasing.md)。
 
 ## 工程
 

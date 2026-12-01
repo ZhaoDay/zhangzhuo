@@ -3,16 +3,22 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MODE=production
 SWIFT_FLAGS=(-O)
+TARGET=arm64-apple-macos14.0
 if [[ "${1:-}" == "--development" ]]; then
     MODE=development
     SWIFT_FLAGS=(-Onone -D WORKSPACE_TESTING)
+elif [[ "${1:-}" == "--release" ]]; then
+    MODE=release
 elif [[ $# -gt 0 ]]; then
-    echo "Usage: $0 [--development]" >&2; exit 2
+    echo "Usage: $0 [--development|--release]" >&2; exit 2
 fi
+[[ $# -le 1 ]] || { echo "Usage: $0 [--development|--release]" >&2; exit 2; }
 BUILD="$ROOT/build/$MODE"
 CONFIG="$ROOT/assets/branding.json"
 if [[ -z "${SIGNING_IDENTITY:-}" ]]; then
-    if security find-identity -v -p codesigning 2>/dev/null | rg -F '"Loupe Dev"' >/dev/null; then
+    if [[ "$MODE" == release ]]; then
+        SIGNING_IDENTITY='-'
+    elif security find-identity -v -p codesigning 2>/dev/null | rg -F '"Loupe Dev"' >/dev/null; then
         SIGNING_IDENTITY='Loupe Dev'
     else
         SIGNING_IDENTITY='-'
@@ -34,7 +40,7 @@ PY
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$ROOT/docs/usage.md" "$APP/Contents/Resources/UsageGuide.md"
-clang -fobjc-arc -include "$BUILD/Branding.h" -c "$ROOT/macos/Workspace/VirtualDisplay.m" -o "$BUILD/VirtualDisplay.o"
+clang -target "$TARGET" -fobjc-arc -include "$BUILD/Branding.h" -c "$ROOT/macos/Workspace/VirtualDisplay.m" -o "$BUILD/VirtualDisplay.o"
 swift "$ROOT/assets/MakeIcon.swift" "$BUILD/AppIcon.iconset" "$APP/Contents/Resources/MenuBarIcon.png"
 iconutil -c icns "$BUILD/AppIcon.iconset" -o "$APP/Contents/Resources/AppIcon.icns"
 SOURCES=()
@@ -42,9 +48,9 @@ while IFS= read -r -d '' file; do SOURCES+=("$file"); done < <(find "$ROOT/macos
 if [[ "$MODE" == development ]]; then
     SOURCES+=("$ROOT/tests/WorkspaceLauncherProbe.swift" "$ROOT/tests/WorkspaceShortcutProbe.swift" "$ROOT/tests/WorkspaceConnectionRecoveryProbe.swift" "$ROOT/tests/WorkspaceControllerChecks.swift" "$ROOT/tests/WorkspaceWindowReturnChecks.swift" "$ROOT/tests/WorkspaceLifecycleChecks.swift" "$ROOT/tests/WorkspacePreviewAspectChecks.swift" "$ROOT/tests/WorkspaceLayoutMemoryChecks.swift" "$ROOT/tests/Demo/WorkspaceDemo.swift")
 fi
-swiftc "${SWIFT_FLAGS[@]}" -parse-as-library -import-objc-header "$ROOT/macos/Workspace/VirtualDisplay.h" \
+swiftc -target "$TARGET" "${SWIFT_FLAGS[@]}" -parse-as-library -import-objc-header "$ROOT/macos/Workspace/VirtualDisplay.h" \
     "${SOURCES[@]}" "$BUILD/Branding.swift" "$BUILD/VirtualDisplay.o" -o "$APP/Contents/MacOS/Loupe"
-python3 - "$CONFIG" "$APP" "$BUNDLE_NAME" <<'PY'
+python3 - "$CONFIG" "$APP" "$BUNDLE_NAME" "$MODE" <<'PY'
 import json,sys,plistlib
 from pathlib import Path
 b=json.load(open(sys.argv[1]));p=Path(sys.argv[2])/'Contents/Info.plist'
@@ -52,6 +58,9 @@ v={'CFBundleExecutable':b['executableName'],'CFBundleIdentifier':b['bundleIdenti
 'CFBundleDisplayName':sys.argv[3],'CFBundleIconFile':'AppIcon.icns','CFBundleVersion':b['build'],
 'CFBundleShortVersionString':b['version'],'CFBundlePackageType':'APPL','LSUIElement':False,
 'LSMinimumSystemVersion':'14.0','NSHighResolutionCapable':True}
+if sys.argv[4] == 'release':
+    v['ZhangzhuoReleaseChannel'] = 'beta'
+    v['ZhangzhuoReleaseTag'] = b['releaseTag']
 p.write_bytes(plistlib.dumps(v))
 PY
 if [[ "$MODE" == development ]]; then
@@ -67,7 +76,7 @@ PY
     codesign --force --sign "$SIGNING_IDENTITY" --identifier com.kozono.loupe.demo "$HELPER"
     FIXTURE="$BUILD/Workspace Fixture.app"
     mkdir -p "$FIXTURE/Contents/MacOS"
-    swiftc -O "$ROOT/tests/Fixtures/window-controls-fixture.swift" -o "$FIXTURE/Contents/MacOS/WorkspaceFixture"
+    swiftc -target "$TARGET" -O "$ROOT/tests/Fixtures/window-controls-fixture.swift" -o "$FIXTURE/Contents/MacOS/WorkspaceFixture"
     python3 - "$FIXTURE" <<'PY'
 import plistlib,sys
 from pathlib import Path
