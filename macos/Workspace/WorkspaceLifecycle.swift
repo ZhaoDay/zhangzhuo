@@ -28,6 +28,9 @@ extension WorkspaceController {
         workspaceToggleButton?.title = isDisablingWorkspace ? "正在停用…" : (online ? "停用工作区" : "启用工作区")
         workspaceToggleButton?.isEnabled = !busy
         ratio.isEnabled = !busy
+        deviceProfileControl.isEnabled = !busy
+        saveDeviceProfileButton?.isEnabled = !busy
+        deleteDeviceProfileButton?.isEnabled = !busy && deviceProfiles.selected != nil
     }
 
     @objc func toggleWorkspace() {
@@ -78,7 +81,7 @@ extension WorkspaceController {
                 let isCurrent = {
                     self.generation == current && self.workspace.displayID == id && self.workspace.revision == revision
                 }
-                let report = try await WorkspaceWindowReturn.sendAll(on: id, applications: applications,
+                let report = try await WorkspaceWindowReturn.sendAll(on: id, applications: applications, layoutMemory: layoutMemory,
                     isCurrent: isCurrent, progress: { completed, total in
                         progressLabel.stringValue = "正在送回窗口 \(completed)/\(total)…"
                     })

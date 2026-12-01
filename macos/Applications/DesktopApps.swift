@@ -339,7 +339,8 @@ struct WorkspaceWindowTarget {
     }
 
     func sendToMainDisplay(preserveMinimized: Bool = false, cascadeIndex: Int = 0,
-                           destinationMainID: CGDirectDisplayID? = nil) async throws {
+                           destinationMainID: CGDirectDisplayID? = nil,
+                           layoutMemory: WorkspaceWindowLayoutMemory? = nil) async throws {
         try validate(allowMinimized: preserveMinimized)
         try Task.checkCancellation()
         let mainID = destinationMainID ?? CGMainDisplayID()
@@ -375,6 +376,7 @@ struct WorkspaceWindowTarget {
         }
         var sourceIDs = sourceWindowIDs()
         var temporarilyRestored = false
+        var movedTowardMain = false
         defer {
             // Even a canceled or failed return must restore the minimized state.
             if temporarilyRestored, !application.isTerminated {
@@ -387,8 +389,14 @@ struct WorkspaceWindowTarget {
             y: main.minY + screen.frame.maxY - visible.maxY,
             width: visible.width, height: visible.height).insetBy(dx: 12, dy: 12)
         guard area.width > 80, area.height > 80 else { throw desktopError("主屏可用区域太小") }
+        layoutMemory?.rememberWorkspace(application, window: window)
+        let home = layoutMemory?.homeFrame(application, window: window, area: area)
         func centeredPosition(for size: CGSize) -> CGPoint {
             let width = min(size.width, area.width), height = min(size.height, area.height)
+            if let home {
+                return CGPoint(x: min(area.maxX - width, max(area.minX, home.minX)),
+                    y: min(area.maxY - height, max(area.minY, home.minY)))
+            }
             let offset = CGFloat(max(0, cascadeIndex) % 8) * 24
             return CGPoint(x: min(area.maxX - width, area.midX - width / 2 + offset),
                 y: min(area.maxY - height, area.midY - height / 2 + offset))
@@ -399,21 +407,38 @@ struct WorkspaceWindowTarget {
                   AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, value) == .success else {
                 throw desktopError("这个窗口暂时无法送回主屏")
             }
+            movedTowardMain = true
+        }
+        func validateDuringReturn() throws {
+            guard !application.isTerminated, CGMainDisplayID() == mainID,
+                  CGDisplayIsActive(displayID) == 1,
+                  axValue(window, kAXRoleAttribute) as? String == kAXWindowRole,
+                  let frame = axFrame(window),
+                  isWorkspaceWindowFrame(frame, in: CGDisplayBounds(displayID))
+                    || (movedTowardMain && isWorkspaceWindowFrame(frame, in: main)) else {
+                throw desktopError("窗口或屏幕已发生变化，请重试")
+            }
         }
         func restoreMinimizedForMove() async throws {
             try Task.checkCancellation()
-            try validate(allowMinimized: true)
+            // The initial move may already have succeeded while minimized.
+            // Restoring size must keep operating on this captured window even
+            // after its position crosses onto the main display.
+            try validateDuringReturn()
             guard AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse) == .success else {
                 throw desktopError("这个最小化窗口暂时无法送回主屏")
             }
             temporarilyRestored = true
-            try await Task.sleep(nanoseconds: 150_000_000)
+            try await waitForWindowPlacementToSettle(window, application: application)
             try Task.checkCancellation()
-            try validate()
+            try validateDuringReturn()
             guard CGMainDisplayID() == mainID else { throw desktopError("主屏已变化，请重试") }
             if sourceIDs.isEmpty { sourceIDs = sourceWindowIDs() }
         }
-        var size = CGSize(width: min(original.width, area.width), height: min(original.height, area.height))
+        var size = home?.size ?? CGSize(width: min(original.width, area.width), height: min(original.height, area.height))
+        // Resizing a minimized window requires deminiaturization. Do it before
+        // moving, so AppKit does not animate from a stale source-screen frame.
+        if wasMinimized, size != original.size { try await restoreMinimizedForMove() }
         // Move before resizing: apps may constrain size on their previous screen.
         do { try move(centeredPosition(for: size)) }
         catch {
@@ -430,17 +455,21 @@ struct WorkspaceWindowTarget {
             try move(centeredPosition(for: size))
             try await Task.sleep(nanoseconds: 100_000_000)
         }
+        if size != original.size, wasMinimized, !temporarilyRestored {
+            try await restoreMinimizedForMove()
+            try move(centeredPosition(for: size))
+        }
         if size != original.size, let value = AXValueCreate(.cgSize, &size) {
             // Non-resizable windows still return with their title bar reachable.
             AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, value)
-            try await Task.sleep(nanoseconds: 100_000_000)
+            try await waitForWindowPlacementToSettle(window, application: application)
         }
         try Task.checkCancellation()
         guard !application.isTerminated, CGMainDisplayID() == mainID,
               let frame = axFrame(window) else { throw desktopError("窗口或主屏已发生变化，请重试") }
         let position = centeredPosition(for: frame.size)
         try move(position)
-        try await Task.sleep(nanoseconds: 180_000_000)
+        try await waitForWindowPlacementToSettle(window, application: application)
         guard let result = axFrame(window),
               abs(result.minX - position.x) < 8, abs(result.minY - position.y) < 8,
               area.contains(CGPoint(x: result.minX + 40, y: result.minY + 20)) else {
@@ -472,13 +501,18 @@ struct WorkspaceWindowTarget {
                 guard AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanTrue) == .success else {
                     throw desktopError("窗口已送回，但无法保留最小化状态")
                 }
-                try await Task.sleep(nanoseconds: 100_000_000)
+                for _ in 0..<30 {
+                    try Task.checkCancellation()
+                    if axValue(window, kAXMinimizedAttribute) as? Bool == true { break }
+                    try await Task.sleep(nanoseconds: 50_000_000)
+                }
             }
             guard axValue(window, kAXMinimizedAttribute) as? Bool == true else {
                 throw desktopError("窗口已送回，但最小化状态未恢复")
             }
         }
         temporarilyRestored = false
+        layoutMemory?.didReturnHome(application, window: window)
     }
 }
 
@@ -501,7 +535,7 @@ func axWorkspaceWindow(pid: pid_t, on bounds: CGRect) -> AXUIElement? {
 /// Window animations can temporarily disagree with AX's requested rectangle.
 /// Wait for the actual window to settle before issuing the next placement step.
 @MainActor
-private func waitForWindowPlacementToSettle(_ window: AXUIElement, application: NSRunningApplication) async throws {
+func waitForWindowPlacementToSettle(_ window: AXUIElement, application: NSRunningApplication) async throws {
     let deadline = ProcessInfo.processInfo.systemUptime + 1.5
     var previous: CGRect?
     var stableSince: TimeInterval?
@@ -529,7 +563,8 @@ private func waitForWindowPlacementToSettle(_ window: AXUIElement, application: 
 
 @MainActor
 func placeApplication(_ app: NSRunningApplication, on bounds: CGRect, bottomInset: CGFloat = 0,
-                      preferredWindow: AXUIElement? = nil) async throws -> AXUIElement {
+                      preferredWindow: AXUIElement? = nil, layoutMemory: WorkspaceWindowLayoutMemory? = nil,
+                      restoreLayout: Bool = true, activateWindow: Bool = true) async throws -> AXUIElement {
     guard AXIsProcessTrusted() else { throw desktopError("请在系统设置中为掌桌开启辅助功能权限。") }
     var selected = preferredWindow ?? axApplicationWindow(pid: app.processIdentifier, workspaceBounds: bounds)
     for _ in 0..<20 where selected == nil {
@@ -538,11 +573,12 @@ func placeApplication(_ app: NSRunningApplication, on bounds: CGRect, bottomInse
         selected = axApplicationWindow(pid: app.processIdentifier, workspaceBounds: bounds)
     }
     guard let window = selected else { throw desktopError("应用没有可移入工作区的窗口；请先打开一个窗口再重试。") }
+    layoutMemory?.captureBeforeMove(app, window: window)
     if axValue(window, kAXMinimizedAttribute) as? Bool == true {
         guard AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse) == .success else {
             throw desktopError("这个窗口无法从最小化恢复")
         }
-        try await Task.sleep(nanoseconds: 250_000_000)
+        try await waitForWindowPlacementToSettle(window, application: app)
     }
     if axValue(window, "AXFullScreen") as? Bool == true {
         guard AXUIElementSetAttributeValue(window, "AXFullScreen" as CFString, kCFBooleanFalse) == .success else {
@@ -558,8 +594,10 @@ func placeApplication(_ app: NSRunningApplication, on bounds: CGRect, bottomInse
         }
         try await Task.sleep(nanoseconds: 300_000_000)
     }
-    let target = CGRect(x: bounds.minX + 12, y: bounds.minY + 30,
+    layoutMemory?.captureBeforeMove(app, window: window)
+    let fitted = CGRect(x: bounds.minX + 12, y: bounds.minY + 30,
         width: bounds.width - 24, height: bounds.height - 42 - bottomInset)
+    let target = (restoreLayout ? layoutMemory?.workspaceFrame(app, window: window) : nil) ?? fitted
     for attempt in 0..<3 {
         try Task.checkCancellation()
         do {
@@ -589,10 +627,29 @@ func placeApplication(_ app: NSRunningApplication, on bounds: CGRect, bottomInse
                    isWorkspaceWindowFrame(frame, in: bounds) {
                     // Minimum-size constraints are valid; never enter a system
                     // full-screen Space to try to bypass an app's window limits.
-                    try await activateWorkspaceWindow(app, window: window, on: bounds)
-                    return window
+                    if activateWindow { try await activateWorkspaceWindow(app, window: window, on: bounds) }
+                    try await waitForWindowPlacementToSettle(window, application: app)
+                    // Activation updates AppKit's owning screen. Reapply once
+                    // after that transition so the old screen cannot cap size.
+                    if let current = axFrame(window), current != target {
+                        if let value = AXValueCreate(.cgSize, &size) { AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, value) }
+                        try await waitForWindowPlacementToSettle(window, application: app)
+                        if let value = AXValueCreate(.cgPoint, &position) { AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, value) }
+                        try await waitForWindowPlacementToSettle(window, application: app)
+                    }
+                    if let final = axFrame(window), isWorkspaceWindowFrame(final, in: bounds),
+                       (abs(final.minX - target.minX) < 8 || (final.width > bounds.width && abs(final.minX - bounds.minX) < 8)),
+                       (abs(final.minY - target.minY) < 8 || (final.height > bounds.height && abs(final.minY - bounds.minY) < 8)),
+                       layoutMemory?.frameMatchesWindowServer(app, window: window) != false {
+                        layoutMemory?.rememberWorkspace(app, window: window)
+                        return window
+                    }
                 }
             }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            if attempt == 2 { throw error }
         }
         try await Task.sleep(nanoseconds: 150_000_000)
     }
@@ -638,7 +695,8 @@ func openWorkspaceApplication(at url: URL, on bounds: CGRect) async throws
 
 @MainActor
 func presentWorkspaceApplication(_ app: NSRunningApplication, on bounds: CGRect, bottomInset: CGFloat,
-                                 preferredWindow: AXUIElement? = nil) async throws -> AXUIElement {
+                                 preferredWindow: AXUIElement? = nil,
+                                 layoutMemory: WorkspaceWindowLayoutMemory? = nil) async throws -> AXUIElement {
     let selected = preferredWindow ?? axApplicationWindow(pid: app.processIdentifier, workspaceBounds: bounds)
     if let window = selected, let frame = axFrame(window), isWorkspaceWindowFrame(frame, in: bounds),
        axValue(window, "AXFullScreen") as? Bool != true {
@@ -650,9 +708,11 @@ func presentWorkspaceApplication(_ app: NSRunningApplication, on bounds: CGRect,
         }
         try Task.checkCancellation()
         try await activateWorkspaceWindow(app, window: window, on: bounds)
+        layoutMemory?.rememberWorkspace(app, window: window)
         return window
     }
-    return try await placeApplication(app, on: bounds, bottomInset: bottomInset, preferredWindow: selected)
+    return try await placeApplication(app, on: bounds, bottomInset: bottomInset, preferredWindow: selected,
+        layoutMemory: layoutMemory)
 }
 
 func workspacePlacementMessage(_ window: AXUIElement, in bounds: CGRect, bottomInset: CGFloat) -> String {

@@ -37,7 +37,11 @@ final class PreviewCanvas: NSView {
         image = nil
         needsDisplay = true
     }
-    func clear() { videoFrame = nil; image = nil; setZoom(1); needsDisplay = true }
+    func clear(resetZoom: Bool = true) {
+        videoFrame = nil; image = nil
+        if resetZoom { setZoom(1) }
+        needsDisplay = true
+    }
     func setZoom(_ value: CGFloat, anchor: NSPoint? = nil) {
         let previous = zoomScale
         zoomScale = min(4, max(1, value))

@@ -39,7 +39,7 @@ iconutil -c icns "$BUILD/AppIcon.iconset" -o "$APP/Contents/Resources/AppIcon.ic
 SOURCES=()
 while IFS= read -r -d '' file; do SOURCES+=("$file"); done < <(find "$ROOT/macos" -name '*.swift' -print0)
 if [[ "$MODE" == development ]]; then
-    SOURCES+=("$ROOT/tests/WorkspaceLauncherProbe.swift" "$ROOT/tests/WorkspaceShortcutProbe.swift" "$ROOT/tests/WorkspaceConnectionRecoveryProbe.swift" "$ROOT/tests/WorkspaceControllerChecks.swift" "$ROOT/tests/WorkspaceWindowReturnChecks.swift" "$ROOT/tests/WorkspaceLifecycleChecks.swift" "$ROOT/tests/WorkspacePreviewAspectChecks.swift" "$ROOT/tests/Demo/WorkspaceDemo.swift")
+    SOURCES+=("$ROOT/tests/WorkspaceLauncherProbe.swift" "$ROOT/tests/WorkspaceShortcutProbe.swift" "$ROOT/tests/WorkspaceConnectionRecoveryProbe.swift" "$ROOT/tests/WorkspaceControllerChecks.swift" "$ROOT/tests/WorkspaceWindowReturnChecks.swift" "$ROOT/tests/WorkspaceLifecycleChecks.swift" "$ROOT/tests/WorkspacePreviewAspectChecks.swift" "$ROOT/tests/WorkspaceLayoutMemoryChecks.swift" "$ROOT/tests/Demo/WorkspaceDemo.swift")
 fi
 swiftc "${SWIFT_FLAGS[@]}" -parse-as-library -import-objc-header "$ROOT/macos/Workspace/VirtualDisplay.h" \
     "${SOURCES[@]}" "$BUILD/Branding.swift" "$BUILD/VirtualDisplay.o" -o "$APP/Contents/MacOS/Loupe"

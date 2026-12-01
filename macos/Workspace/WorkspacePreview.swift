@@ -113,6 +113,7 @@ extension WorkspaceController {
         previewDetachedMessage?.isHidden = false; previewWindowButton?.title = "显示独立窗口"
         if previewWindow.isMiniaturized { previewWindow.deminiaturize(nil) }
         previewWindow.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
+        saveLocalWindowGeometry()
         reconcilePreview()
     }
 
@@ -122,13 +123,21 @@ extension WorkspaceController {
         let source = workspace.isOnline ? workspace.bounds.size : CGSize(width: preset.1, height: preset.2)
         guard source.width > 0, source.height > 0 else { return }
         let aspect = source.width / source.height
-        if let previous = previewWindowAspect, abs(previous - aspect) < 0.0001 { return }
+        let key = layoutMemory.context?.key ?? workspaceLayoutKey
+        if let previous = previewWindowAspect, abs(previous - aspect) < 0.0001, previewWindowLayoutKey == key { return }
         let main = NSScreen.screens.first { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == CGMainDisplayID() }
         let currentScreen = previewWindow.screen.flatMap { screen -> NSScreen? in
             let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
             return id == workspace.displayID ? nil : screen
         }
         guard let screen = currentScreen ?? main ?? NSScreen.screens.first else { return }
+        isRestoringWindowGeometry = true
+        defer { isRestoringWindowGeometry = false }
+        if localWindowMemory.restore(previewWindow, key: "workspacePreviewFrame:\(key)", screen: screen) {
+            previewWindowAspect = aspect; previewWindowLayoutKey = key
+            host.layoutSubtreeIfNeeded(); canvas.needsDisplay = true
+            return
+        }
         host.layoutSubtreeIfNeeded()
         let titleHeight = previewWindow.frame.height - host.bounds.height
         let maximum = CGSize(width: min(1180, screen.visibleFrame.width - 80),
@@ -146,6 +155,7 @@ extension WorkspaceController {
             y: min(available.maxY - frame.height, max(available.minY, oldCenter.y - frame.height / 2)))
         previewWindow.setFrameOrigin(origin)
         previewWindowAspect = aspect
+        previewWindowLayoutKey = key
         host.layoutSubtreeIfNeeded(); canvas.needsDisplay = true
     }
 

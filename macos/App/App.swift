@@ -100,7 +100,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if controller == nil {
             controller = WorkspaceController()
             #if WORKSPACE_TESTING
-            if desktopArgument("--lifecycle-test-output") != nil { controller?.workspaceEnabled = true }
+            if desktopArgument("--lifecycle-test-output") != nil || desktopArgument("--layout-test-output") != nil { controller?.workspaceEnabled = true }
             #endif
         }
         controller?.show()

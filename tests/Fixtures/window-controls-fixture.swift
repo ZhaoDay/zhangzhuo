@@ -200,6 +200,8 @@ final class Fixture: NSObject, NSApplicationDelegate, NSWindowDelegate {
             "unexposedWindowID": unexposedWindow?.windowNumber ?? 0,
             "unexposedWindowVisible": unexposedWindow?.isVisible ?? false,
             "frame": window.map { NSStringFromRect($0.frame) } ?? "",
+            "screenID": window?.screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber ?? 0,
+            "screenFrame": window?.screen.map { NSStringFromRect($0.frame) } ?? "",
             "mainSiblingFrame": mainSibling.map { NSStringFromRect($0.frame) } ?? "",
             "mainSiblingVisible": mainSibling?.isVisible ?? false,
             "workspaceWindows": workspaceSiblings.map {

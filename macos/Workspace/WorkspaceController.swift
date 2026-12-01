@@ -57,6 +57,15 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
     let appearanceControl = NSSegmentedControl()
     var appearanceDefaults: UserDefaults = .standard
     let menuSizeControl = NSSegmentedControl()
+    var layoutMemory = WorkspaceWindowLayoutMemory()
+    var deviceProfiles = WorkspaceDeviceProfiles()
+    var localWindowMemory = WorkspaceLocalWindowMemory()
+    let deviceProfileControl = NSPopUpButton()
+    var saveDeviceProfileButton: NSButton?
+    var deleteDeviceProfileButton: NSButton?
+    var isRestoringWindowGeometry = false
+    var previewWindowLayoutKey: String?
+    var pendingLayoutWindows: [(NSRunningApplication, AXUIElement)] = []
     let previewStatus = NSTextField(wrappingLabelWithString: "本机预览未开启")
     var workspaceEnabled = UserDefaults.standard.object(forKey: "workspaceEnabled") as? Bool ?? true
     var isPreparingWorkspace = false
@@ -104,6 +113,7 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
     #if WORKSPACE_TESTING
     var previewTestStarted = false
     var previewAspectTestStarted = false
+    var layoutTestStarted = false
     #endif
     var consoleClosed = false
     let powerSwitch = NSButton(checkboxWithTitle: "节能模式", target: nil, action: nil)
@@ -568,7 +578,13 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
     @objc func changeRatio() {
         guard presets.indices.contains(ratio.indexOfSelectedItem) else { return }
         UserDefaults.standard.set(presets[ratio.indexOfSelectedItem].0, forKey: "workspacePreset")
+        refreshDeviceProfileControl()
         if workspaceEnabled { restart() }
+        else {
+            configureWorkspaceLayout()
+            previewWindowAspect = nil
+            if !previewWindowClosed { adaptPreviewWindowToWorkspace() }
+        }
     }
     @objc func reconnect() {
         previewFailed = false
@@ -739,9 +755,9 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
                 let placedWindow: AXUIElement
                 if document == nil {
                     placedWindow = try await presentWorkspaceApplication(app, on: virtualBounds,
-                        bottomInset: launcher.requiredApplicationBottomInset, preferredWindow: existingWindow)
+                        bottomInset: launcher.requiredApplicationBottomInset, preferredWindow: existingWindow, layoutMemory: layoutMemory)
                 } else {
-                    placedWindow = try await placeApplication(app, on: virtualBounds, preferredWindow: existingWindow)
+                    placedWindow = try await placeApplication(app, on: virtualBounds, preferredWindow: existingWindow, layoutMemory: layoutMemory)
                 }
                 controlledApp = app
                 windowActions.remember(WorkspaceWindowTarget(application: app, window: placedWindow, displayID: workspace.displayID))
@@ -783,7 +799,8 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
         launchTask = Task { @MainActor in
             do {
                 try target.validate()
-                let placed = try await placeApplication(app, on: virtualBounds, bottomInset: launcher.requiredApplicationBottomInset, preferredWindow: target.window)
+                let placed = try await placeApplication(app, on: virtualBounds, bottomInset: launcher.requiredApplicationBottomInset,
+                    preferredWindow: target.window, layoutMemory: layoutMemory, restoreLayout: false)
                 guard generation == current else { return }
                 controlledApp = app
                 controlDesktop()
@@ -810,7 +827,7 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
         let current = generation
         launchTask = Task { @MainActor in
             do {
-                try await target.sendToMainDisplay()
+                try await target.sendToMainDisplay(layoutMemory: layoutMemory)
                 guard generation == current, !Task.isCancelled else { return }
                 if controlledApp?.processIdentifier == target.application.processIdentifier { controlledApp = nil }
                 controlDesktop()
@@ -850,7 +867,8 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
         let current = generation
         launchTask = Task { @MainActor in
             do {
-                let placed = try await presentWorkspaceApplication(app, on: virtualBounds, bottomInset: launcher.requiredApplicationBottomInset, preferredWindow: selected)
+                let placed = try await presentWorkspaceApplication(app, on: virtualBounds, bottomInset: launcher.requiredApplicationBottomInset,
+                    preferredWindow: selected, layoutMemory: layoutMemory)
                 try Task.checkCancellation()
                 guard generation == current else { return }
                 controlledApp = app
@@ -885,7 +903,9 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
     }
 
     func restart() {
+        let layoutWindows = layoutMemory.managedWorkspaceWindows()
         stopSession()
+        pendingLayoutWindows = layoutWindows
         isPreparingWorkspace = true
         oppoButton.isEnabled = false
         if oppoTask == nil { oppoStatus.isHidden = true }
@@ -901,7 +921,7 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
             window.setContentSize(NSSize(width: width, height: height))
             window.center()
         }
-        canvas.clear()
+        canvas.clear(resetZoom: usesDemo)
         #if WORKSPACE_TESTING
         savedFirstFrame = false
         #endif
@@ -918,6 +938,9 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
                 try await workspace.prepare(width: preset.1, height: preset.2)
                 guard self.generation == generation else { return }
                 virtualBounds = workspace.bounds
+                configureWorkspaceLayout()
+                await restoreManagedWorkspaceWindows(generation: generation)
+                guard self.generation == generation else { return }
                 if !previewWindowClosed { adaptPreviewWindowToWorkspace() }
                 isPreparingWorkspace = false
                 refreshWorkspaceStatus()
@@ -941,6 +964,10 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
                 if !previewAspectTestStarted, let output = desktopArgument("--preview-aspect-test-output") {
                     previewAspectTestStarted = true
                     Task { @MainActor in await runPreviewAspectTest(output: URL(fileURLWithPath: output)) }
+                }
+                if !layoutTestStarted, let output = desktopArgument("--layout-test-output") {
+                    layoutTestStarted = true
+                    Task { @MainActor in await runLayoutMemoryTest(output: URL(fileURLWithPath: output)) }
                 }
                 if !lifecycleTestStarted, let output = desktopArgument("--lifecycle-test-output") {
                     lifecycleTestStarted = true
@@ -999,7 +1026,7 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
         server?.stop(); server = nil
         let previous = streamer
         streamer = nil; activePreviewFPS = 0
-        canvas.clear()
+        canvas.clear(resetZoom: usesDemo)
         metrics.stringValue = "预览已暂停"
         if let previous {
             // Wait for capture to stop before reusing the TCP port or starting a
@@ -1184,6 +1211,9 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
     }
 
     func stopSession() {
+        saveLocalWindowGeometry()
+        layoutMemory.captureWorkspaceLayouts()
+        layoutMemory.context = nil
         isPreparingWorkspace = false
         isDisablingWorkspace = false
         shortcutRunner.cancel()
@@ -1217,11 +1247,15 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
         toDeskTask?.cancel(); toDeskTask = nil
         stopSession()
         workspace.stop()
+        WorkspacePreferenceDomain.cleanUp()
     }
     func windowDidMiniaturize(_ notification: Notification) { reconcilePreview() }
     func windowDidDeminiaturize(_ notification: Notification) { reconcilePreview() }
+    func windowDidMove(_ notification: Notification) { saveLocalWindowGeometry() }
+    func windowDidResize(_ notification: Notification) { saveLocalWindowGeometry() }
     @objc func applicationVisibilityChanged(_ notification: Notification) { reconcilePreview() }
     func windowWillClose(_ notification: Notification) {
+        saveLocalWindowGeometry()
         if let closing = notification.object as? NSWindow, closing === previewWindow {
             previewWindowClosed = true
             attachPreviewSurface(to: consolePreviewMount)

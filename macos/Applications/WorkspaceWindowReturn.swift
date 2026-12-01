@@ -130,6 +130,7 @@ enum WorkspaceWindowReturn {
 
     @MainActor
     static func sendAll(on displayID: CGDirectDisplayID, applications: [NSRunningApplication]? = nil,
+                        layoutMemory: WorkspaceWindowLayoutMemory? = nil,
                         isCurrent: () -> Bool = { true }, progress: (Int, Int) -> Void = { _, _ in }) async throws -> WorkspaceWindowReturnReport {
         let mainID = CGMainDisplayID()
         let bounds = CGDisplayBounds(displayID)
@@ -148,7 +149,7 @@ enum WorkspaceWindowReturn {
             try validateContext()
             do {
                 try await target.sendToMainDisplay(preserveMinimized: true,
-                    cascadeIndex: report.returnedCount, destinationMainID: mainID)
+                    cascadeIndex: report.returnedCount, destinationMainID: mainID, layoutMemory: layoutMemory)
                 report.returnedCount += 1
             } catch is CancellationError {
                 throw CancellationError()

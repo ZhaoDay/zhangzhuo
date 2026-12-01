@@ -100,12 +100,18 @@ extension WorkspaceController {
             content.bottomAnchor.constraint(equalTo: document.bottomAnchor, constant: -28)
         ] + content.arrangedSubviews.map { $0.widthAnchor.constraint(equalTo: content.widthAnchor) })
         canvas.onDraw = { [weak self] frame, at in self?.record(frame, at: at) }
-        canvas.onZoom = { [weak self] scale in self?.zoomLabel.stringValue = "\(Int((scale * 100).rounded()))%" }
+        canvas.onZoom = { [weak self] scale in
+            guard let self else { return }
+            zoomLabel.stringValue = "\(Int((scale * 100).rounded()))%"
+            deviceProfiles.rememberZoom(scale, for: layoutMemory.context?.key ?? workspaceLayoutKey)
+        }
+        configureWorkspaceLayout()
         window.setContentSize(NSSize(width: width, height: height))
-        selectConsolePage(.workspace)
+        if !localWindowMemory.restore(window, key: WorkspaceLocalWindowMemory.consoleKey, screen: screen) { window.center() }
+        selectConsolePage(localWindowMemory.page)
         window.makeKeyAndOrderFront(nil)
-        window.setContentSize(NSSize(width: width, height: height)); window.center()
         NSApp.activate(ignoringOtherApps: true)
+        saveLocalWindowGeometry()
     }
 
     func consoleLabel(_ text: String, size: CGFloat = 16, weight: NSFont.Weight = .medium, secondary: Bool = false) -> NSTextField {
@@ -157,6 +163,20 @@ extension WorkspaceController {
            let index = presets.firstIndex(where: { $0.0 == saved }) { ratio.selectItem(at: index) }
         ratio.controlSize = .large; ratio.font = .systemFont(ofSize: 14)
         ratio.target = self; ratio.action = #selector(changeRatio)
+        ratio.identifier = NSUserInterfaceItemIdentifier("zhangzhuo-ratio")
+        ratio.setAccessibilityLabel("屏幕比例")
+        deviceProfileControl.controlSize = .large; deviceProfileControl.font = .systemFont(ofSize: 14)
+        deviceProfileControl.target = self; deviceProfileControl.action = #selector(changeDeviceProfile(_:))
+        deviceProfileControl.identifier = NSUserInterfaceItemIdentifier("zhangzhuo-device-profile")
+        deviceProfileControl.setAccessibilityLabel("设备预设")
+        deviceProfileControl.widthAnchor.constraint(equalToConstant: 212).isActive = true
+        saveDeviceProfileButton = consoleAction("保存", action: #selector(saveDeviceProfile))
+        deleteDeviceProfileButton = consoleAction("删除", action: #selector(deleteDeviceProfile))
+        saveDeviceProfileButton?.toolTip = "按名称保存当前比例和菜单配置"
+        deleteDeviceProfileButton?.toolTip = "删除选中的预设，当前工作区配置保留"
+        let deviceRow = consoleRow([consoleLabel("设备预设", size: 14), NSView(), deviceProfileControl,
+            saveDeviceProfileButton!, deleteDeviceProfileButton!])
+        refreshDeviceProfileControl()
         let ratioRow = consoleRow([consoleLabel("屏幕比例", size: 14), NSView(), ratio])
         ratio.widthAnchor.constraint(equalToConstant: 212).isActive = true
         let ratioHelp = consoleHelp("连接 Mac 后，在远控应用中选择工作区。更换比例后重新选择。")
@@ -181,7 +201,7 @@ extension WorkspaceController {
         workspaceLifecycleStatus.identifier = NSUserInterfaceItemIdentifier("zhangzhuo-workspace-lifecycle-status")
         workspaceLifecycleStatus.isHidden = true
         let workspaceRow = consoleRow([state, NSView(), workspaceToggleButton!])
-        addConsoleCard(consoleCard(AppBranding.workspaceDisplayName, views: [workspaceRow, ratioRow, ratioHelp,
+        addConsoleCard(consoleCard(AppBranding.workspaceDisplayName, views: [workspaceRow, deviceRow, ratioRow, ratioHelp,
             workspaceLifecycleStatus]), to: .workspace)
         menuSizeControl.segmentCount = WorkspaceMenuSize.allCases.count
         menuSizeControl.trackingMode = .selectOne; menuSizeControl.controlSize = .large
@@ -209,6 +229,7 @@ extension WorkspaceController {
     @objc func changeBarPosition(_ sender: NSSegmentedControl) {
         guard WorkspaceBarPosition.allCases.indices.contains(sender.selectedSegment) else { return }
         launcher.setBarPosition(WorkspaceBarPosition.allCases[sender.selectedSegment])
+        refreshDeviceProfileControl()
     }
 
     func buildSettingsPage() {
@@ -244,7 +265,10 @@ extension WorkspaceController {
 
     @objc func changeMenuSize(_ sender: NSSegmentedControl) {
         guard WorkspaceMenuSize.allCases.indices.contains(sender.selectedSegment) else { return }
+        layoutMemory.captureWorkspaceLayouts()
         launcher.setMenuSize(WorkspaceMenuSize.allCases[sender.selectedSegment])
+        configureWorkspaceLayout()
+        refreshDeviceProfileControl()
     }
     @objc func refreshPermissionStatus() {
         accessibilityStatus.stringValue = "辅助功能：" + (AXIsProcessTrusted() ? "已允许" : "未允许，窗口操作需要此权限")
@@ -328,6 +352,7 @@ extension WorkspaceController {
         guard let page = WorkspaceConsolePage(rawValue: sender.tag) else { return }; selectConsolePage(page)
     }
     func selectConsolePage(_ page: WorkspaceConsolePage) {
+        if !usesDemo { localWindowMemory.savePage(page) }
         consolePage = page; consoleTitle.stringValue = page.title; consoleDetail.stringValue = page.detail
         for (key, view) in consolePageViews { view.isHidden = key != page }
         consoleScroll?.isHidden = page == .preview

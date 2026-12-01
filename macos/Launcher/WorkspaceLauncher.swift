@@ -1,14 +1,14 @@
 import AppKit
 import ScreenCaptureKit
 
-enum WorkspaceMenuSize: String, CaseIterable {
+enum WorkspaceMenuSize: String, CaseIterable, Codable {
     case standard, large
     static let preferenceKey = "workspaceMenuSize"
     var title: String { self == .standard ? "标准" : "大号" }
     var scale: CGFloat { self == .standard ? 1 : 1.25 }
 }
 
-enum WorkspaceBarPosition: String, CaseIterable {
+enum WorkspaceBarPosition: String, CaseIterable, Codable {
     case left, center, right
     static let preferenceKey = "workspaceBarPosition"
     static let edgeInset: CGFloat = 16

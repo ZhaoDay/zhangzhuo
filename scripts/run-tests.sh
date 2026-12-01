@@ -5,9 +5,9 @@ MODE="${1:-}"
 case "$MODE" in
     launcher|shortcuts|interface) [[ $# == 2 ]] || { echo "Usage: $0 {launcher|shortcuts|interface} DISPLAY_ID" >&2; exit 2; } ;;
     recovery) [[ $# == 1 ]] || exit 2 ;;
-    preview|preview-aspect|pinned|return|lifecycle) [[ $# == 1 ]] || exit 2
+    preview|preview-aspect|pinned|return|lifecycle|layout) [[ $# == 1 ]] || exit 2
         if pgrep -x Loupe >/dev/null; then echo 'Quit the workspace app before controller tests.' >&2; exit 1; fi ;;
-    *) echo "Usage: $0 {launcher DISPLAY_ID|shortcuts DISPLAY_ID|interface DISPLAY_ID|recovery|preview|pinned|return|lifecycle}" >&2; exit 2 ;;
+    *) echo "Usage: $0 {launcher DISPLAY_ID|shortcuts DISPLAY_ID|interface DISPLAY_ID|recovery|preview|preview-aspect|pinned|return|lifecycle|layout}" >&2; exit 2 ;;
 esac
 APP="$ROOT/build/development/掌桌 Dev.app"
 FIXTURE="$ROOT/build/development/Workspace Fixture.app"
