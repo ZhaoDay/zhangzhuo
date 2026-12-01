@@ -55,8 +55,8 @@ enum OPPOConnection {
     private static let label = "com.oplus.dsp.rc"
     private static let executable = "/Applications/O+Connect.app/Contents/Resources/daemon/oplus_remote_service"
 
-    /// Only the explicit connection button invokes this; preview recovery never does.
-    static func prepare() async throws {
+    /// Only the explicit restart button invokes this; preview recovery never does.
+    static func restart() async throws {
         let home = FileManager.default.homeDirectoryForCurrentUser
         let paths = [home.appendingPathComponent("Library/LaunchAgents/\(label).plist"),
                      URL(fileURLWithPath: "/Library/LaunchAgents/\(label).plist")]
@@ -80,7 +80,7 @@ enum OPPOConnection {
             }
             try await Task.sleep(nanoseconds: 200_000_000)
         }
-        throw workspaceError("OPPO 后台尚未运行，请稍后重新准备连接。")
+        throw workspaceError("OPPO 后台尚未运行，请稍后重试。")
     }
 
     @discardableResult

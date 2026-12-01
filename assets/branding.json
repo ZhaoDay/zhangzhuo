@@ -1,8 +1,9 @@
 {
   "displayName": "掌桌",
+  "workspaceDisplayName": "Zhangzhuo Workspace",
   "subtitle": "手机上的 Mac 工作区",
   "bundleIdentifier": "com.kozono.loupe.host",
   "executableName": "Loupe",
-  "version": "0.4.3",
-  "build": "24"
+  "version": "0.5.3",
+  "build": "34"
 }

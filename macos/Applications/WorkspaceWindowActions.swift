@@ -110,17 +110,22 @@ final class WorkspaceWindowActions {
                 remember(previous)
                 launcher.setStatus("已切换到 \(previous.application.localizedName ?? "上一个应用")")
             } catch {
+                guard !Task.isCancelled else { return }
                 launcher.showFeedback(error.localizedDescription)
                 print("workspace switch failed: \(error.localizedDescription)")
             }
         }
     }
 
+    func cancelPendingActions() {
+        activationTask?.cancel(); activationTask = nil
+        switchTask?.cancel(); switchTask = nil
+    }
+
     func stop() {
         if let observer { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         observer = nil
-        activationTask?.cancel(); activationTask = nil
-        switchTask?.cancel(); switchTask = nil
+        cancelPendingActions()
         history.removeAll()
     }
 }

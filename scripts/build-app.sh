@@ -28,8 +28,8 @@ import json,sys
 from pathlib import Path
 b=json.load(open(sys.argv[1]));p=Path(sys.argv[2])
 q=lambda s:json.dumps(s,ensure_ascii=False)
-(p/'Branding.swift').write_text('enum AppBranding {\n'+f'    static let name = {q(b["displayName"])}\n    static let subtitle = {q(b["subtitle"])}\n    static let bundleIdentifier = {q(b["bundleIdentifier"])}\n'+'}\n')
-(p/'Branding.h').write_text('#define WORKSPACE_DISPLAY_NAME @'+q(b['displayName'])+'\n')
+(p/'Branding.swift').write_text('enum AppBranding {\n'+f'    static let name = {q(b["displayName"])}\n    static let workspaceDisplayName = {q(b["workspaceDisplayName"])}\n    static let subtitle = {q(b["subtitle"])}\n    static let bundleIdentifier = {q(b["bundleIdentifier"])}\n'+'}\n')
+(p/'Branding.h').write_text('#define WORKSPACE_DISPLAY_NAME @'+q(b['workspaceDisplayName'])+'\n')
 PY
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -39,7 +39,7 @@ iconutil -c icns "$BUILD/AppIcon.iconset" -o "$APP/Contents/Resources/AppIcon.ic
 SOURCES=()
 while IFS= read -r -d '' file; do SOURCES+=("$file"); done < <(find "$ROOT/macos" -name '*.swift' -print0)
 if [[ "$MODE" == development ]]; then
-    SOURCES+=("$ROOT/tests/WorkspaceLauncherProbe.swift" "$ROOT/tests/WorkspaceControllerChecks.swift" "$ROOT/tests/Demo/WorkspaceDemo.swift")
+    SOURCES+=("$ROOT/tests/WorkspaceLauncherProbe.swift" "$ROOT/tests/WorkspaceShortcutProbe.swift" "$ROOT/tests/WorkspaceControllerChecks.swift" "$ROOT/tests/WorkspaceWindowReturnChecks.swift" "$ROOT/tests/Demo/WorkspaceDemo.swift")
 fi
 swiftc "${SWIFT_FLAGS[@]}" -parse-as-library -import-objc-header "$ROOT/macos/Workspace/VirtualDisplay.h" \
     "${SOURCES[@]}" "$BUILD/Branding.swift" "$BUILD/VirtualDisplay.o" -o "$APP/Contents/MacOS/Loupe"

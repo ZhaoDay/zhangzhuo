@@ -40,13 +40,18 @@ func activateWorkspaceWindow(_ application: NSRunningApplication, window: AXUIEl
         // An accepted activation or raise request does not guarantee that the
         // window is visible yet. Also accept an already presented window when
         // an app declines a redundant raise request.
-        for _ in 0..<8 {
+        var visibleSince: TimeInterval?
+        for _ in 0..<12 {
             try Task.checkCancellation()
             try target.validate()
             if NSWorkspace.shared.frontmostApplication?.processIdentifier == application.processIdentifier,
                let visible = try? WorkspaceWindowTarget.captureVisible(on: displayID),
                visible.application.processIdentifier == application.processIdentifier,
-               CFEqual(visible.window, window) { return }
+               CFEqual(visible.window, window) {
+                let now = ProcessInfo.processInfo.systemUptime
+                if let visibleSince, now - visibleSince >= 0.15 { return }
+                if visibleSince == nil { visibleSince = now }
+            } else { visibleSince = nil }
             guard ProcessInfo.processInfo.systemUptime < deadline else { break }
             try await Task.sleep(nanoseconds: 50_000_000)
         }

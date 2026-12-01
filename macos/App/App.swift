@@ -7,6 +7,7 @@ struct WorkspaceApp {
     #if WORKSPACE_TESTING
     static var retainedDemo: WorkspaceDemoDelegate?
     static var retainedLauncherProbe: WorkspaceLauncherProbe?
+    static var retainedShortcutProbe: WorkspaceShortcutProbe?
     #endif
 
     @MainActor
@@ -30,6 +31,12 @@ struct WorkspaceApp {
             let delegate = WorkspaceLauncherProbe()
             retainedLauncherProbe = delegate; app.delegate = delegate
             app.setActivationPolicy(.accessory); app.run(); return
+        }
+        if CommandLine.arguments.contains("--shortcut-probe") {
+            let delegate = WorkspaceShortcutProbe()
+            retainedShortcutProbe = delegate; app.delegate = delegate
+            // The editor is a console sheet; exercise the production activation policy.
+            app.setActivationPolicy(.regular); app.run(); return
         }
         #endif
         if CommandLine.arguments.contains("--host") {

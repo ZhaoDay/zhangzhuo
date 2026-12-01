@@ -18,6 +18,7 @@ private final class LauncherPanel: NSPanel {
 
 private final class LauncherButton: NSButton {
     var applicationURL: URL?
+    var shortcutID: UUID?
     var iconSize: CGFloat = 18
     var templateIcon = false
     private var tintedIcon: NSImage?
@@ -114,6 +115,7 @@ final class WorkspaceLauncher: NSObject, NSSearchFieldDelegate {
     var onZoomApplication: ((UInt8) -> Void)?
     var onMoveCurrentApplication: (() -> Void)?
     var onPrepareQuitApplication: (() -> WorkspaceQuitAction?)?
+    var onShortcutButton: ((UUID) -> Void)?
     private(set) var isExpanded = false
     private var displayID: CGDirectDisplayID = 0
     private var barPanel: LauncherPanel?
@@ -136,6 +138,10 @@ final class WorkspaceLauncher: NSObject, NSSearchFieldDelegate {
     private var pendingQuitAction: WorkspaceQuitAction?
     private let defaults: UserDefaults
     private var preferences: WorkspaceAppPreferences { WorkspaceAppPreferences(defaults: defaults) }
+    private var shortcuts: WorkspaceShortcutPreferences { WorkspaceShortcutPreferences(defaults: defaults) }
+    #if WORKSPACE_TESTING
+    var testMenuHeightLimit: CGFloat?
+    #endif
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -534,6 +540,22 @@ final class WorkspaceLauncher: NSObject, NSSearchFieldDelegate {
             group("固定应用", apps: sections.pinned)
             group("最近应用", apps: sections.recent, columns: 3)
             add(row([button("更多应用", symbol: "square.grid.2x2", action: #selector(moreApplications(_:)))]), 56)
+            let custom = shortcuts.enabledButtons
+            if !custom.isEmpty {
+                add(label("快捷按钮"), 24)
+                for offset in stride(from: 0, to: custom.count, by: 2) {
+                    var cells: [NSView] = custom[offset..<min(offset + 2, custom.count)].map { item in
+                        let result = button(item.name, action: #selector(shortcutPressed(_:)))
+                        result.shortcutID = item.id
+                        result.toolTip = "\(item.name) · \(item.stroke.title) · \(item.scope.title)"
+                        result.setAccessibilityLabel(item.name)
+                        result.setAccessibilityHelp("\(item.stroke.title)，\(item.scope.title)")
+                        return result
+                    }
+                    while cells.count < 2 { cells.append(NSView()) }
+                    add(row(cells), 56)
+                }
+            }
             let functions = NSView()
             functions.wantsLayer = true
             functions.layer?.backgroundColor = NSColor(calibratedWhite: 0.16, alpha: 1).cgColor
@@ -578,13 +600,36 @@ final class WorkspaceLauncher: NSObject, NSSearchFieldDelegate {
             add(tip, 44)
         }
         panel.contentView = root
+        var availableHeight = max(180, screen.frame.maxY - 24 - overlayFrame(on: screen, height: 0).minY)
+        #if WORKSPACE_TESTING
+        if let testMenuHeightLimit { availableHeight = min(availableHeight, testMenuHeightLimit) }
+        #endif
+        var container: NSView = root
+        if height > availableHeight {
+            // Keep full-size touch controls reachable on short or landscape displays.
+            stack.removeFromSuperview()
+            let scroll = NSScrollView()
+            scroll.translatesAutoresizingMaskIntoConstraints = false
+            scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true; scroll.drawsBackground = false
+            let document = DesktopSidebarView()
+            document.translatesAutoresizingMaskIntoConstraints = false
+            scroll.documentView = document
+            document.addSubview(stack); root.addSubview(scroll)
+            NSLayoutConstraint.activate([
+                scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor), scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+                scroll.topAnchor.constraint(equalTo: root.topAnchor), scroll.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+                document.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+                document.heightAnchor.constraint(equalToConstant: height)
+            ])
+            container = document
+        }
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
-            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
-            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 12),
-            stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12)
+            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 12),
+            stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -12),
+            stack.topAnchor.constraint(equalTo: container.topAnchor, constant: 12),
+            stack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -12)
         ])
-        panel.setFrame(overlayFrame(on: screen, height: height), display: true)
+        panel.setFrame(overlayFrame(on: screen, height: min(height, availableHeight)), display: true)
         root.layoutSubtreeIfNeeded()
     }
 
@@ -600,6 +645,10 @@ final class WorkspaceLauncher: NSObject, NSSearchFieldDelegate {
     @objc private func zoomInPressed() { onZoomApplication?(16) }
     @objc private func zoomResetPressed() { onZoomApplication?(18) }
     @objc private func moveCurrentPressed() { onMoveCurrentApplication?() }
+    @objc private func shortcutPressed(_ sender: LauncherButton) {
+        guard let id = sender.shortcutID, shortcuts.enabledButtons.contains(where: { $0.id == id }) else { return }
+        onShortcutButton?(id)
+    }
     @objc private func openApplication(_ sender: LauncherButton) {
         guard let url = sender.applicationURL else { return }
         collapse()
@@ -804,7 +853,7 @@ final class WorkspaceLauncher: NSObject, NSSearchFieldDelegate {
                 "width": Double(button.bounds.width), "height": Double(button.bounds.height),
                 "contentFits": ceil((button.title as NSString).size(withAttributes: [.font: button.font!]).width)
                     + (button.image == nil ? 0 : button.iconSize + 8) + 24 <= button.bounds.width,
-                "app": button.applicationURL?.path ?? ""]
+                "app": button.applicationURL?.path ?? "", "shortcutID": button.shortcutID?.uuidString ?? ""]
         }
         func windowInfo(_ window: LauncherPanel, role: String) -> [String: Any] {
             ["role": role, "windowID": window.windowNumber, "visible": window.isVisible,

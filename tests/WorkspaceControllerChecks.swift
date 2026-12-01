@@ -229,11 +229,19 @@ extension WorkspaceController {
             _ = await wait { fixture.flatMap { axWindow(pid: $0.processIdentifier) } != nil }
             defaults.removeObject(forKey: "launcherPinnedApplications")
             pinnedButton.performClick(nil)
-            checks["consoleShowsFourConfigurationSlots"] = !pinnedPanel.isHidden && pinnedChoices.count == 4 && pinnedRemovers.count == 4
+            checks["consoleShowsSixConfigurationSlots"] = !pinnedPanel.isHidden && pinnedChoices.count == 6 && pinnedRemovers.count == 6
             // Same validated commit path used after the native application picker.
             try applyPinnedApplication(url, at: 0)
             checks["consolePinPersists"] = WorkspaceAppPreferences(defaults: .standard).pinnedURLs.first == WorkspaceAppPreferences.canonical(url)
-            checks["consoleUpdatesCountAndRemoveButton"] = pinnedButton.title.contains("1/4") && pinnedRemovers[0].isEnabled
+            checks["consoleUpdatesCountAndRemoveButton"] = pinnedButton.title.contains("1/6") && pinnedRemovers[0].isEnabled
+            let extraApps = DesktopApplication.installed().filter { WorkspaceAppPreferences.canonical($0.url) != WorkspaceAppPreferences.canonical(url) }
+            guard extraApps.count >= 5 else { throw desktopError("not enough applications for six-slot configuration") }
+            for index in 1..<6 { try applyPinnedApplication(extraApps[index-1].url, at: index) }
+            checks["consoleSixthPinPersistsAndCanBeRemoved"] = appPreferences.pinnedURLs.count == 6 && pinnedButton.title.contains("6/6") && pinnedRemovers[5].isEnabled && pinnedChoices[5].isEnabled
+            pinnedPanel.onMove?(0, 5)
+            checks["consoleDragCanReachSixthPosition"] = appPreferences.pinnedURLs.last == WorkspaceAppPreferences.canonical(url)
+            pinnedPanel.onMove?(5, 0)
+            for index in stride(from: 5, through: 1, by: -1) { pinnedRemovers[index].performClick(nil) }
             launcher.expand()
             details["pinnedLauncher"] = launcher.snapshot()
             guard let button = (launcher.snapshot()["buttons"] as? [[String: Any]])?.first(where: { $0["app"] as? String == url.path }) else { throw desktopError("pinned app not in launcher") }
@@ -245,7 +253,7 @@ extension WorkspaceController {
             }
             checks["appPinDoesNotEnableVideoOrDemo"] = streamer == nil && timer == nil && demoPID == nil
             pinnedRemovers[0].performClick(nil)
-            checks["consoleUnpinUsesActualButton"] = appPreferences.pinnedURLs.isEmpty && pinnedButton.title.contains("0/4") && !pinnedRemovers[0].isEnabled
+            checks["consoleUnpinUsesActualButton"] = appPreferences.pinnedURLs.isEmpty && pinnedButton.title.contains("0/6") && !pinnedRemovers[0].isEnabled
             checks["unpinDoesNotQuitApp"] = fixture?.isTerminated == false
             checks["workspaceAndOPPOReadinessUnchanged"] = workspace.displayID == displayID && workspace.revision == revision && oppoPreparedRevision == readiness
         } catch { checks["consolePinTestCompleted"] = false; details["error"] = error.localizedDescription }

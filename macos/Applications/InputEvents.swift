@@ -1,5 +1,42 @@
 import AppKit
 
+func moveShortcutPointerToWorkspace(_ displayID: CGDirectDisplayID) throws {
+    let bounds = CGDisplayBounds(displayID)
+    guard displayID != 0, CGDisplayIsActive(displayID) != 0, !bounds.isEmpty,
+          let cursor = CGEvent(source: nil)?.location else {
+        throw desktopError("工作区不可用，请重试。")
+    }
+    let point = bounds.contains(cursor) ? cursor : CGPoint(x: bounds.midX, y: bounds.midY)
+    guard let moved = CGEvent(mouseEventSource: CGEventSource(stateID: .privateState),
+        mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) else {
+        throw desktopError("无法将鼠标移入工作区，请重试。")
+    }
+    guard CGWarpMouseCursorPosition(point) == .success else {
+        throw desktopError("无法将鼠标移入工作区，请重试。")
+    }
+    // Deliver the move before the hotkey so pointer-based tools choose this display.
+    moved.post(tap: .cghidEventTap)
+}
+
+func postShortcut(_ stroke: WorkspaceKeyStroke, targetPID: pid_t? = nil) {
+    let source = CGEventSource(stateID: .privateState)
+    let modifiers: [(CGEventFlags, CGKeyCode)] = [(.maskControl, 59), (.maskAlternate, 58),
+        (.maskShift, 56), (.maskCommand, 55), (.maskSecondaryFn, 63)]
+    let held = modifiers.filter { stroke.flags.contains($0.0) }
+    var flags = CGEventFlags()
+    func deliver(_ code: CGKeyCode, down: Bool, flags: CGEventFlags, modifier: Bool = false) {
+        guard let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down) else { return }
+        if modifier { event.type = .flagsChanged }
+        event.flags = flags
+        if let targetPID { event.postToPid(targetPID) } else { event.post(tap: .cghidEventTap) }
+    }
+    for (flag, code) in held { flags.insert(flag); deliver(code, down: true, flags: flags, modifier: true) }
+    deliver(stroke.keyCode, down: true, flags: stroke.flags)
+    deliver(stroke.keyCode, down: false, flags: stroke.flags)
+    // Explicit releases also finish system gestures such as the app switcher.
+    for (flag, code) in held.reversed() { flags.remove(flag); deliver(code, down: false, flags: flags, modifier: true) }
+}
+
 func postKey(_ key: CGKeyCode, flags: CGEventFlags = [], targetPID: pid_t? = nil) {
     let source = CGEventSource(stateID: .hidSystemState)
     if let down = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: true) {

@@ -2,7 +2,7 @@ import AppKit
 
 /// Fixed shortcuts, not background processes. Both surfaces read the same store.
 struct WorkspaceAppPreferences {
-    static let maximumPinned = 4
+    static let maximumPinned = 6
     static let maximumRecent = 3
     let defaults: UserDefaults
 

@@ -454,6 +454,134 @@ final class WorkspaceLauncherProbe: NSObject, NSApplicationDelegate {
 
     @objc private func tickQuitHeartbeat() { quitHeartbeat += 1 }
 
+    private func checkApplicationOpening(on id: CGDirectDisplayID, directory: URL) async {
+        guard let fixturePath = desktopArgument("--window-fixture") else { return }
+        let source = URL(fileURLWithPath: fixturePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let original = NSWorkspace.shared.frontmostApplication
+        var applications: [NSRunningApplication] = []
+        var bundles: [URL] = []
+        defer {
+            let owned = NSWorkspace.shared.runningApplications.filter { application in
+                bundles.contains { $0.resolvingSymlinksInPath().path == application.bundleURL?.resolvingSymlinksInPath().path }
+            }
+            for application in applications+owned where !application.isTerminated { application.terminate() }
+            for bundle in bundles {
+                let unregister = Process()
+                unregister.executableURL = URL(fileURLWithPath: "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister")
+                unregister.arguments = ["-u", bundle.path]
+                try? unregister.run(); unregister.waitUntilExit()
+                try? FileManager.default.removeItem(at: bundle)
+            }
+            original?.activate(options: [])
+        }
+        func makeBundle(_ name: String, ignoreReopen: Bool = false, oversized: Bool = false, desktopArea: Bool = false) throws -> (URL, URL) {
+            let bundle = directory.appendingPathComponent(name+".app")
+            let state = directory.appendingPathComponent(name+"-state.json")
+            try FileManager.default.copyItem(at: source, to: bundle)
+            bundles.append(bundle)
+            let plist = bundle.appendingPathComponent("Contents/Info.plist")
+            var info = try PropertyListSerialization.propertyList(from: Data(contentsOf: plist), format: nil) as! [String: Any]
+            info["CFBundleIdentifier"] = "com.kozono.loupe.fixture.open."+UUID().uuidString.lowercased()
+            info["WorkspaceFixtureDisplayID"] = CGMainDisplayID()
+            info["WorkspaceFixtureStatePath"] = state.path
+            info["WorkspaceFixtureInitialWindowDelay"] = ignoreReopen ? 0 : 1.2
+            info["WorkspaceFixtureIgnoreReopen"] = ignoreReopen
+            if desktopArea { info["WorkspaceFixtureNonWindowDisplayID"] = id }
+            if oversized {
+                info["WorkspaceFixtureMinimumWidth"] = CGDisplayBounds(id).width+280
+                info["WorkspaceFixtureClampOversizedPosition"] = true
+            }
+            try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0).write(to: plist)
+            let signing = Process()
+            signing.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+            signing.arguments = ["--force", "--sign", "-", "--identifier", info["CFBundleIdentifier"] as! String, bundle.path]
+            signing.standardError = FileHandle.nullDevice
+            try signing.run(); signing.waitUntilExit()
+            guard signing.terminationStatus == 0 else { throw desktopError("专用打开测试窗口签名失败") }
+            return (bundle, state)
+        }
+        func reopenCount(_ state: URL) -> Int {
+            guard let data = try? Data(contentsOf: state),
+                  let info = try? JSONSerialization.jsonObject(with: data) as? [String:Any] else { return -1 }
+            return info["reopenRequests"] as? Int ?? -1
+        }
+        do {
+            let bounds = CGDisplayBounds(id)
+            let (bundle, state) = try makeBundle("Opening Fixture", desktopArea: true)
+            let opened = try await openWorkspaceApplication(at: bundle, on: bounds)
+            applications.append(opened.application)
+            let exposedWindows = axValue(AXUIElementCreateApplication(opened.application.processIdentifier),kAXWindowsAttribute) as? [AXUIElement] ?? []
+            checks["openingFixtureExposesDesktopScrollArea"] = exposedWindows.contains { axValue($0,kAXRoleAttribute) as? String == kAXScrollAreaRole && axFrame($0).map { isWorkspaceWindowFrame($0,in:bounds) } == true }
+            checks["workspaceSelectionRejectsNonWindowEntries"] = axWorkspaceWindow(pid:opened.application.processIdentifier,on:bounds) == nil
+            checks["freshLaunchWaitsForDelayedWindow"] = axValue(opened.window,kAXRoleAttribute) as? String == kAXWindowRole
+            result["openingRequestedBundle"] = bundle.path
+            result["openingActualBundle"] = opened.application.bundleURL?.path ?? "missing"
+            checks["freshLaunchUsesRequestedApplication"] = opened.application.bundleURL?.resolvingSymlinksInPath().path == bundle.resolvingSymlinksInPath().path
+            let window = try await presentWorkspaceApplication(opened.application,on:bounds,bottomInset:WorkspaceLauncher.applicationBottomInset,preferredWindow:opened.window)
+            checks["freshLaunchMovesWindowToWorkspace"] = axFrame(window).map { isWorkspaceWindowFrame($0,in:bounds) } == true
+            let frame = axFrame(window), reopens = reopenCount(state)
+            let reused = try await openWorkspaceApplication(at:bundle,on:bounds)
+            _ = try await presentWorkspaceApplication(reused.application,on:bounds,bottomInset:WorkspaceLauncher.applicationBottomInset,preferredWindow:reused.window)
+            checks["existingApplicationOpenReusesProcess"] = reused.application.processIdentifier == opened.application.processIdentifier
+            checks["existingApplicationOpenReusesWindow"] = CFEqual(reused.window,window)
+            checks["existingApplicationOpenKeepsSize"] = axFrame(window) == frame
+            checks["existingApplicationOpenAvoidsReopenEvent"] = reopenCount(state) == reopens
+            let target = WorkspaceWindowTarget(application:opened.application,window:window,displayID:id)
+            try target.perform(.minimize)
+            await pause(250)
+            let minimized = try await openWorkspaceApplication(at:bundle,on:bounds)
+            _ = try await presentWorkspaceApplication(minimized.application,on:bounds,bottomInset:WorkspaceLauncher.applicationBottomInset,preferredWindow:minimized.window)
+            checks["openingMinimizedApplicationRestoresSameWindow"] = CFEqual(minimized.window,window) && axValue(window,kAXMinimizedAttribute) as? Bool != true && axFrame(window)?.size == frame?.size
+            try target.perform(.close)
+            checks["windowlessFixtureHasNoWindow"] = await waitFor { axApplicationWindow(pid:opened.application.processIdentifier) == nil }
+            let beforeReopen = reopenCount(state)
+            let reopened = try await openWorkspaceApplication(at:bundle,on:bounds)
+            let restored = try await presentWorkspaceApplication(reopened.application,on:bounds,bottomInset:WorkspaceLauncher.applicationBottomInset,preferredWindow:reopened.window)
+            checks["windowlessOpenDeliversReopenEvent"] = reopenCount(state) > beforeReopen
+            checks["windowlessOpenKeepsOriginalProcess"] = reopened.application.processIdentifier == opened.application.processIdentifier
+            checks["windowlessOpenCreatesVisibleWorkspaceWindow"] = axFrame(restored).map { isWorkspaceWindowFrame($0,in:bounds) } == true && (try? WorkspaceWindowTarget.captureVisible(on:id).application.processIdentifier) == opened.application.processIdentifier
+            if checks["windowlessOpenCreatesVisibleWorkspaceWindow"] != true {
+                var observations: [[String: Any]] = []
+                for _ in 0..<6 {
+                    let records = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] ?? []
+                    observations.append([
+                        "axFrame": axFrame(restored).map { NSStringFromRect($0) } ?? "missing",
+                        "frontmostPID": NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0,
+                        "expectedPID": opened.application.processIdentifier,
+                        "visiblePID": (try? WorkspaceWindowTarget.captureVisible(on:id).application.processIdentifier) ?? 0,
+                        "windowServerFrames": records.filter { $0[kCGWindowOwnerPID as String] as? pid_t == opened.application.processIdentifier }.compactMap { $0[kCGWindowBounds as String] }
+                    ])
+                    await pause(50)
+                }
+                result["windowlessVisibilityFailureObservations"] = observations
+            }
+            let (ignoringBundle, _) = try makeBundle("Windowless Fixture",ignoreReopen:true)
+            let ignoring = try await openWorkspaceApplication(at:ignoringBundle,on:bounds)
+            applications.append(ignoring.application)
+            let ignoringWindow = try await presentWorkspaceApplication(ignoring.application,on:bounds,bottomInset:WorkspaceLauncher.applicationBottomInset,preferredWindow:ignoring.window)
+            try WorkspaceWindowTarget(application:ignoring.application,window:ignoringWindow,displayID:id).perform(.close)
+            checks["ignoringReopenFixtureHasNoWindow"] = await waitFor { axApplicationWindow(pid:ignoring.application.processIdentifier) == nil }
+            let canceled = Task { @MainActor in try await openWorkspaceApplication(at:ignoringBundle,on:bounds) }
+            await pause(200); canceled.cancel()
+            do { _ = try await canceled.value; checks["windowlessOpenSupportsCancellation"] = false }
+            catch is CancellationError { checks["windowlessOpenSupportsCancellation"] = true }
+            catch { checks["windowlessOpenSupportsCancellation"] = false }
+            do { _ = try await openWorkspaceApplication(at:ignoringBundle,on:bounds); checks["windowlessOpenReportsMissingWindow"] = false }
+            catch { checks["windowlessOpenReportsMissingWindow"] = error.localizedDescription.contains("没有可用窗口") }
+            checks["windowlessFailureDoesNotRelaunchOrQuit"] = !ignoring.application.isTerminated && NSWorkspace.shared.runningApplications.filter { $0.bundleURL?.resolvingSymlinksInPath().path == ignoringBundle.resolvingSymlinksInPath().path }.count == 1
+            let (oversizedBundle, _) = try makeBundle("Oversized Fixture",oversized:true)
+            let oversized = try await openWorkspaceApplication(at:oversizedBundle,on:bounds)
+            applications.append(oversized.application)
+            let oversizedWindow = try await presentWorkspaceApplication(oversized.application,on:bounds,bottomInset:WorkspaceLauncher.applicationBottomInset,preferredWindow:oversized.window)
+            checks["oversizedWindowClampedToDisplayEdgeIsAccepted"] = axFrame(oversizedWindow).map { $0.width > bounds.width && abs($0.minX-bounds.minX)<3 } == true
+            checks["oversizedWindowIsActuallyPresented"] = (try? WorkspaceWindowTarget.captureVisible(on:id).application.processIdentifier) == oversized.application.processIdentifier && NSWorkspace.shared.frontmostApplication?.processIdentifier == oversized.application.processIdentifier
+            checks["oversizedWindowPlacementReportsMinimumSize"] = workspacePlacementMessage(oversizedWindow,in:bounds,bottomInset:WorkspaceLauncher.applicationBottomInset).contains("最小窗口尺寸")
+        } catch {
+            checks["applicationOpeningChecksCompleted"] = false
+            result["applicationOpeningError"] = error.localizedDescription
+        }
+    }
+
     private func run() async {
         guard let idText = desktopArgument("--launcher-probe"), let id = UInt32(idText),
               CGDisplayIsActive(id) != 0, id != CGMainDisplayID(),
@@ -604,36 +732,47 @@ final class WorkspaceLauncherProbe: NSObject, NSApplicationDelegate {
         launcher.expand()
         let preferences = WorkspaceAppPreferences(defaults: probeDefaults)
         let installed = DesktopApplication.installed().filter { !["com.kozono.loupe.host", "com.kozono.loupe.demo"].contains(Bundle(url: $0.url)?.bundleIdentifier ?? "") }
-        if installed.count >= 5 {
+        if installed.count >= 9 {
             do {
                 for index in 0..<4 { try preferences.set(installed[index].url, at: index) }
-                checks["fourPinsPersistInSharedStore"] = WorkspaceAppPreferences(defaults: probeDefaults).pinnedURLs.count == 4
-                do { try preferences.set(installed[4].url, at: 4); checks["pinCapacityEnforced"] = false } catch { checks["pinCapacityEnforced"] = true }
+                launcher.refreshApplications()
+                let fourPinHeight = NSRectFromString(launcher.snapshot()["overlayFrame"] as? String ?? "").height
+                for index in 4..<6 { try preferences.set(installed[index].url, at: index) }
+                checks["sixPinsPersistInSharedStore"] = WorkspaceAppPreferences(defaults: probeDefaults).pinnedURLs.count == 6
+                do { try preferences.set(installed[6].url, at: 6); checks["pinCapacityEnforced"] = false } catch { checks["pinCapacityEnforced"] = true }
                 do { try preferences.set(installed[0].url, at: 1); checks["duplicatePinsRejected"] = false } catch { checks["duplicatePinsRejected"] = true }
                 let sections = preferences.sections(catalog: installed, recent: installed + installed)
-                checks["fourPinsAndThreeUniqueRecent"] = sections.pinned.count == 4 && sections.recent.count == 3 && Set((sections.pinned + sections.recent).map { $0.url.path }).count == 7
+                checks["sixPinsAndThreeUniqueRecent"] = sections.pinned.count == 6 && sections.recent.count == 3 && Set((sections.pinned + sections.recent).map { $0.url.path }).count == 9
                 launcher.refreshApplications()
                 let appButtons = (launcher.snapshot()["buttons"] as? [[String: Any]])?.filter { ($0["app"] as? String)?.isEmpty == false } ?? []
-                checks["phonePanelHasAtMostSevenUniqueApps"] = appButtons.count <= 7 && Set(appButtons.compactMap { $0["app"] as? String }).count == appButtons.count
+                checks["phonePanelHasSixPinnedAndAtMostNineUniqueApps"] = appButtons.count <= 9 && Set(appButtons.compactMap { $0["app"] as? String }).count == appButtons.count
                 let pinnedPaths = Set(preferences.pinnedURLs.map(\.path))
+                let pinnedButtons = appButtons.filter { pinnedPaths.contains($0["app"] as? String ?? "") }
+                let pinnedRows = Dictionary(grouping: pinnedButtons, by: { $0["y"] as? Double ?? 0 })
+                checks["sixPinnedButtonsUseThreeRowsOfTwo"] = pinnedButtons.count == 6 && pinnedRows.count == 3 && pinnedRows.values.allSatisfy { $0.count == 2 }
+                checks["sixPinsAddOnlyOneRowToOverlay"] = NSRectFromString(launcher.snapshot()["overlayFrame"] as? String ?? "").height == fourPinHeight + 66
+                checkBarLayout("sixPins", against: initial)
                 checks["phoneAppsUseTwoPinnedAndThreeRecentColumns"] = appButtons.allSatisfy {
                     let minimumWidth = pinnedPaths.contains($0["app"] as? String ?? "") ? 290.0 : 194.0
                     return ($0["width"] as? Double ?? 0) >= minimumWidth && $0["height"] as? Double == 56
                 }
                 await capture("pinned.png", directory: directory)
                 let initialOrder = preferences.pinnedURLs.map(\.path)
-                try preferences.move(from: 0, to: 3)
-                let reordered = [initialOrder[1], initialOrder[2], initialOrder[3], initialOrder[0]]
+                try preferences.move(from: 0, to: 5)
+                let reordered = Array(initialOrder.dropFirst()) + [initialOrder[0]]
                 checks["pinDragMovePersistsOrder"] = WorkspaceAppPreferences(defaults: probeDefaults).pinnedURLs.map(\.path) == reordered
                 launcher.refreshApplications()
                 let movedButtons = (launcher.snapshot()["buttons"] as? [[String: Any]])?.compactMap { $0["app"] as? String }.filter { reordered.contains($0) } ?? []
                 checks["pinMoveUpdatesLauncherOrder"] = movedButtons == reordered
                 do { try preferences.move(from: -1, to: 0); checks["invalidPinMoveRejected"] = false } catch { checks["invalidPinMoveRejected"] = true }
                 checks["invalidPinMoveKeepsOrder"] = preferences.pinnedURLs.map(\.path) == reordered
-                try preferences.move(from: 3, to: 0)
+                try preferences.move(from: 5, to: 0)
                 checks["pinMoveBackRestoresOrder"] = preferences.pinnedURLs.map(\.path) == initialOrder
                 preferences.remove(at: 1)
-                checks["unpinCompactsAndPersistsOrder"] = preferences.pinnedURLs.map(\.path) == [installed[0], installed[2], installed[3]].map { WorkspaceAppPreferences.canonical($0.url).path }
+                checks["unpinCompactsAndPersistsOrder"] = preferences.pinnedURLs.map(\.path) == [installed[0], installed[2], installed[3], installed[4], installed[5]].map { WorkspaceAppPreferences.canonical($0.url).path }
+                preferences.remove(at: 4)
+                launcher.refreshApplications()
+                checks["fourPinsDoNotReserveEmptyThirdRow"] = preferences.pinnedURLs.count == 4 && NSRectFromString(launcher.snapshot()["overlayFrame"] as? String ?? "").height == fourPinHeight
             } catch { checks["pinConfigurationCompleted"] = false; result["pinError"] = error.localizedDescription }
         } else { checks["pinFixtureAvailable"] = false }
         launcher.expand()
@@ -691,6 +830,7 @@ final class WorkspaceLauncherProbe: NSObject, NSApplicationDelegate {
         }
         await checkWindowOperations(on: id, directory: directory)
         await checkMinimizeAndSwitch(on: id, directory: directory)
+        await checkApplicationOpening(on: id, directory: directory)
         launcher.expand()
         launcher.hide()
         checks["hideRemovesBothPanels"] = (launcher.snapshot()["panels"] as? [[String: Any]])?.allSatisfy { $0["visible"] as? Bool == false } == true
