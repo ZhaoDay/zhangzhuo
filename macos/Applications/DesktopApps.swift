@@ -246,7 +246,7 @@ struct WorkspaceWindowTarget {
 
     static func capture(on displayID: CGDirectDisplayID) throws -> WorkspaceWindowTarget {
         guard AXIsProcessTrusted() else { throw desktopError("请为掌桌开启辅助功能权限。") }
-        guard CGDisplayIsActive(displayID) != 0, displayID != CGMainDisplayID(),
+        guard CGDisplayIsActive(displayID) == 1, displayID != CGMainDisplayID(),
               let app = NSWorkspace.shared.frontmostApplication,
               app.processIdentifier != getpid(), app.activationPolicy == .regular,
               app.bundleIdentifier != "com.kozono.loupe.host",
@@ -267,7 +267,7 @@ struct WorkspaceWindowTarget {
     /// WindowServer order selects the window the phone actually shows, even
     /// when keyboard focus belongs to the main display or the launcher search.
     static func visibleTargets(on displayID: CGDirectDisplayID) -> [WorkspaceWindowTarget] {
-        guard AXIsProcessTrusted(), displayID != CGMainDisplayID(), CGDisplayIsActive(displayID) != 0 else { return [] }
+        guard AXIsProcessTrusted(), displayID != CGMainDisplayID(), CGDisplayIsActive(displayID) == 1 else { return [] }
         let bounds = CGDisplayBounds(displayID)
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
         var windowsByPID: [pid_t: [AXUIElement]] = [:]
@@ -310,7 +310,7 @@ struct WorkspaceWindowTarget {
     }
 
     func validate(allowMinimized: Bool = false) throws {
-        guard !application.isTerminated, CGDisplayIsActive(displayID) != 0,
+        guard !application.isTerminated, CGDisplayIsActive(displayID) == 1,
               displayID != CGMainDisplayID(),
               axValue(window, kAXRoleAttribute) as? String == kAXWindowRole,
               (allowMinimized || axValue(window, kAXMinimizedAttribute) as? Bool != true),

@@ -4,6 +4,13 @@
 
 static id gVirtualDisplay = nil;
 
+// Declare the initializer signatures so ARC can consume the allocated receiver
+// and own the retained result. Untyped dynamic calls lose those init semantics.
+@interface NSObject (ZhangzhuoVirtualDisplayInitializers)
+- (instancetype)initWithDescriptor:(id)descriptor;
+- (instancetype)initWithWidth:(unsigned int)width height:(unsigned int)height refreshRate:(double)rate;
+@end
+
 CGDirectDisplayID LoupeCreateVirtualDisplay(unsigned int width, unsigned int height) {
     Class descClass = NSClassFromString(@"CGVirtualDisplayDescriptor");
     Class dispClass = NSClassFromString(@"CGVirtualDisplay");
@@ -32,18 +39,14 @@ CGDirectDisplayID LoupeCreateVirtualDisplay(unsigned int width, unsigned int hei
     [desc setValue:@(arc4random_uniform(0xFFFF)) forKey:@"serialNum"];
     [desc setValue:dispatch_get_main_queue() forKey:@"queue"];
 
-    id allocated = [dispClass alloc];
-    id display = [allocated performSelector:@selector(initWithDescriptor:) withObject:desc];
+    id display = [[dispClass alloc] initWithDescriptor:desc];
     if (!display) return 0;
 
     id settings = [[setClass alloc] init];
     // The capture path requests its own output pixel size.
     [settings setValue:@NO forKey:@"hiDPI"];
 
-    SEL modeSel = @selector(initWithWidth:height:refreshRate:);
-    typedef id (*ModeInit)(id, SEL, unsigned int, unsigned int, double);
-    ModeInit modeInit = (ModeInit)[modeClass instanceMethodForSelector:modeSel];
-    id mode = modeInit([modeClass alloc], modeSel, width, height, 60.0);
+    id mode = [[modeClass alloc] initWithWidth:width height:height refreshRate:60.0];
     [settings setValue:(mode ? @[mode] : @[]) forKey:@"modes"];
 
     SEL applySel = @selector(applySettings:);

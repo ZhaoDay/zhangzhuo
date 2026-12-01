@@ -21,7 +21,7 @@ final class WorkspaceShortcutRunner {
         do {
             guard AXIsProcessTrusted() else { throw desktopError("请为掌桌开启辅助功能权限。") }
             let screen = displayID()
-            guard screen != 0, CGDisplayIsActive(screen) != 0 else { return }
+            guard screen != 0, CGDisplayIsActive(screen) == 1 else { return }
             let target: WorkspaceWindowTarget?
             if button.scope == .application {
                 guard let visible = WorkspaceWindowTarget.visibleTargets(on: screen).first else {

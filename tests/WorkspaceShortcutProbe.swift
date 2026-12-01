@@ -15,6 +15,13 @@ final class WorkspaceShortcutProbe: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         Task { @MainActor in await run() }
     }
+    private func selectOperations(_ launcher: WorkspaceLauncher) async {
+        guard let info = (launcher.snapshot()["buttons"] as? [[String: Any]])?.first(where: {
+            $0["title"] as? String == "窗口与快捷"
+        }) else { return }
+        launcher.sendProbeClick(info); await pause()
+    }
+
     private func pause(_ ms: UInt64 = 180) async { try? await Task.sleep(nanoseconds: ms * 1_000_000) }
     private func focusEditor(_ editor: WorkspaceShortcutEditor) async throws {
         NSApp.activate(ignoringOtherApps: true)
@@ -149,7 +156,7 @@ final class WorkspaceShortcutProbe: NSObject, NSApplicationDelegate {
             hostWindow = host; host.makeKeyAndOrderFront(nil)
             settings.expandForTesting()
             launcher.onShortcutButton = { runner.perform($0) }
-            launcher.show(on: id); launcher.expand()
+            launcher.show(on: id); launcher.expand(); await selectOperations(launcher)
             await pause()
             checks["emptyConfigurationAddsNoMenuButtons"] = (launcher.snapshot()["buttons"] as? [[String:Any]] ?? []).allSatisfy { ($0["shortcutID"] as? String ?? "").isEmpty }
             button("zhangzhuo-shortcut-add", in: settings)?.performClick(nil)
@@ -205,7 +212,7 @@ final class WorkspaceShortcutProbe: NSObject, NSApplicationDelegate {
             checks["cancelLeavesSavedConfigurationUntouched"] = preferences.buttons.first == custom
 
             for n in 0..<3 { try preferences.save(WorkspaceShortcutButton(name: "备用\(n+1)", stroke: stroke, scope: .global)) }
-            settings.reload(); launcher.refreshApplications(); launcher.expand(); await pause()
+            settings.reload(); launcher.refreshApplications(); launcher.expand(); await selectOperations(launcher); await pause()
             host.contentView?.layoutSubtreeIfNeeded()
             let customButtons = (launcher.snapshot()["buttons"] as? [[String:Any]] ?? []).filter { !($0["shortcutID"] as? String ?? "").isEmpty }
             let rows = Dictionary(grouping: customButtons, by: { $0["y"] as? Double ?? 0 })
@@ -278,7 +285,7 @@ final class WorkspaceShortcutProbe: NSObject, NSApplicationDelegate {
                 return json["keyEvents"] as? [[String:Any]] ?? []
             }
             custom.scope = .application
-            try preferences.save(custom); settings.reload(); launcher.refreshApplications(); launcher.expand(); await pause()
+            try preferences.save(custom); settings.reload(); launcher.refreshApplications(); launcher.expand(); await selectOperations(launcher); await pause()
             // A main-screen console owns focus; application scope still selects the visible workspace app.
             host.makeKeyAndOrderFront(nil); await pause(100)
             let beforeTargeted = fixtureKeys().count
@@ -315,18 +322,20 @@ final class WorkspaceShortcutProbe: NSObject, NSApplicationDelegate {
                 editor.save(nil); await pause()
                 checks["editingPreservesIdentityAndUpdatesMenuName"] = preferences.buttons.first?.id == customID && preferences.buttons.first?.name == "改名后的键"
             } else { checks["editingPreservesIdentityAndUpdatesMenuName"] = false }
-            try preferences.move(from: 0, to: 3); settings.reload(); launcher.refreshApplications(); launcher.expand(); await pause()
+            try preferences.move(from: 0, to: 3); settings.reload(); launcher.refreshApplications(); launcher.expand(); await selectOperations(launcher); await pause()
             let finalButtons = (launcher.snapshot()["buttons"] as? [[String:Any]] ?? []).filter { !($0["shortcutID"] as? String ?? "").isEmpty }
             checks["reorderedConfigurationMatchesMenu"] = finalButtons.compactMap { $0["shortcutID"] as? String } == preferences.enabledButtons.map { $0.id.uuidString }
             let apps = WorkspaceAppPreferences(defaults: defaults)
             for (index, path) in ["/System/Library/CoreServices/Finder.app", "/System/Applications/TextEdit.app", "/System/Applications/System Settings.app", "/System/Applications/App Store.app", "/System/Applications/Calculator.app", "/System/Applications/Preview.app"].enumerated() {
                 try apps.set(URL(fileURLWithPath: path), at: index)
             }
-            launcher.testMenuHeightLimit = 600
-            launcher.show(on: CGMainDisplayID()); launcher.expand(); await pause()
+            // Paging reduces the normal menu height; force an actual short viewport.
+            launcher.testMenuHeightLimit = 400
+            launcher.show(on: CGMainDisplayID()); launcher.expand(); await selectOperations(launcher); await pause()
             let menu = NSRectFromString(launcher.snapshot()["overlayFrame"] as? String ?? "")
             let mainScreen = NSScreen.screens.first { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == CGMainDisplayID() }
             checks["largeMenuStaysInsideShortDisplay"] = mainScreen?.frame.contains(menu) == true
+            checks["shortMenuHeightIsClamped"] = menu.height == 400
             let menuWindow = NSApp.windows.first { $0.windowNumber == launcher.snapshot()["windowID"] as? Int }
             checks["overflowingMenuProvidesScrollView"] = menuWindow?.contentView.map { descendants($0).contains { $0 is NSScrollView } } == true
             checks["probeCreatesNoVirtualDisplays"] = initialDisplays == NSScreen.screens.map { $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber }

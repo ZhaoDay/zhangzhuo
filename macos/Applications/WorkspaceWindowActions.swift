@@ -125,7 +125,10 @@ final class WorkspaceWindowActions {
     func stop() {
         if let observer { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         observer = nil
-        cancelPendingActions()
-        history.removeAll()
+        resetSession()
+    }
+
+    func resetSession() {
+        cancelPendingActions(); history.removeAll(); lastMinimize = -.infinity
     }
 }

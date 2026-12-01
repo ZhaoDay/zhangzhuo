@@ -1,6 +1,29 @@
 import AppKit
 import ScreenCaptureKit
 
+enum WorkspaceMenuSize: String, CaseIterable {
+    case standard, large
+    static let preferenceKey = "workspaceMenuSize"
+    var title: String { self == .standard ? "标准" : "大号" }
+    var scale: CGFloat { self == .standard ? 1 : 1.25 }
+}
+
+enum WorkspaceBarPosition: String, CaseIterable {
+    case left, center, right
+    static let preferenceKey = "workspaceBarPosition"
+    static let edgeInset: CGFloat = 16
+    var title: String { switch self { case .left: "左"; case .center: "中"; case .right: "右" } }
+
+    func originX(in frame: NSRect, width: CGFloat) -> CGFloat {
+        let inset = min(Self.edgeInset, max(0, (frame.width - width) / 2))
+        switch self {
+        case .left: return frame.minX + inset
+        case .center: return frame.midX - width / 2
+        case .right: return frame.maxX - inset - width
+        }
+    }
+}
+
 /// A normal WindowServer window on the workspace, shared by both capture paths.
 /// Clicking its controls leaves keyboard focus in the user's working app.
 private final class LauncherPanel: NSPanel {
@@ -21,7 +44,11 @@ private final class LauncherButton: NSButton {
     var shortcutID: UUID?
     var iconSize: CGFloat = 18
     var templateIcon = false
-    private var tintedIcon: NSImage?
+    var interfaceScale: CGFloat = 1
+    var selected = false
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance(); needsDisplay = true
+    }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     // Custom drawing fills the entire frame. Native button alignment insets
     // vary with the symbol and otherwise add pixels outside the touch layout.
@@ -31,42 +58,39 @@ private final class LauncherButton: NSButton {
         image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
         image?.size = NSSize(width: iconSize, height: iconSize)
         templateIcon = true
-        tintedIcon = nil
     }
 
     private func contentIcon() -> NSImage? {
         guard let image else { return nil }
         guard templateIcon else { return image }
-        if let tintedIcon { return tintedIcon }
         let icon = NSImage(size: NSSize(width: iconSize, height: iconSize), flipped: false) { rect in
             image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1,
                 respectFlipped: true, hints: nil)
-            NSColor.white.setFill()
+            (self.selected ? NSColor.controlAccentColor : NSColor.labelColor).setFill()
             rect.fill(using: .sourceAtop)
             return true
         }
-        tintedIcon = icon
         return icon
     }
 
     override func draw(_ dirtyRect: NSRect) {
         let background = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 10, yRadius: 10)
-        NSColor(calibratedWhite: isHighlighted ? 0.34 : 0.23, alpha: 1).setFill()
+        (isHighlighted || selected ? WorkspaceTheme.pressed : WorkspaceTheme.button).setFill()
         background.fill()
-        NSColor.white.withAlphaComponent(0.08).setStroke()
+        WorkspaceTheme.border.setStroke()
         background.lineWidth = 1
         background.stroke()
-        let content = bounds.insetBy(dx: 12, dy: 8)
+        let content = bounds.insetBy(dx: 12 * interfaceScale, dy: 8 * interfaceScale)
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineBreakMode = .byTruncatingTail
         let text = NSAttributedString(string: title, attributes: [
             .font: font ?? NSFont.systemFont(ofSize: 16, weight: .medium),
-            .foregroundColor: NSColor.white.withAlphaComponent(isEnabled ? 1 : 0.45),
+            .foregroundColor: (selected ? NSColor.controlAccentColor : NSColor.labelColor).withAlphaComponent(isEnabled ? 1 : 0.45),
             .paragraphStyle: paragraph
         ])
         let icon = contentIcon()
         let imageWidth = icon == nil ? 0 : iconSize
-        let gap: CGFloat = icon == nil ? 0 : 8
+        let gap: CGFloat = icon == nil ? 0 : 8 * interfaceScale
         let textSize = text.size()
         let textWidth = min(ceil(textSize.width), max(0, content.width - imageWidth - gap))
         let groupWidth = imageWidth + gap + textWidth
@@ -84,7 +108,7 @@ private final class LauncherButton: NSButton {
     }
 }
 
-final class LauncherSearchBox: NSView {
+final class LauncherSearchBox: WorkspaceSurfaceView {
     weak var field: NSSearchField?
 
     override func mouseDown(with event: NSEvent) {
@@ -125,6 +149,7 @@ final class WorkspaceLauncher: NSObject, NSSearchFieldDelegate {
     private var barButtons: [LauncherButton] = []
     private var barButtonWidthConstraint: NSLayoutConstraint?
     private var isSearching = false
+    private var showsOperations = false
     private let searchField = NSSearchField()
     private var searchGrid: NSStackView?
     private var searchSummary: NSTextField?
@@ -148,6 +173,51 @@ final class WorkspaceLauncher: NSObject, NSSearchFieldDelegate {
         super.init()
     }
 
+    var barPosition: WorkspaceBarPosition {
+        WorkspaceBarPosition(rawValue: defaults.string(forKey: WorkspaceBarPosition.preferenceKey) ?? "") ?? .center
+    }
+
+    var menuSize: WorkspaceMenuSize {
+        WorkspaceMenuSize(rawValue: defaults.string(forKey: WorkspaceMenuSize.preferenceKey) ?? "") ?? .standard
+    }
+    private func scaled(_ value: CGFloat) -> CGFloat { value * menuSize.scale }
+    var requiredApplicationBottomInset: CGFloat { Self.applicationBottomInset + scaled(80) - 80 }
+
+    func setMenuSize(_ size: WorkspaceMenuSize) {
+        let previousSize = menuSize
+        defaults.set(size.rawValue, forKey: WorkspaceMenuSize.preferenceKey)
+        guard previousSize != size else { return }
+        guard barPanel?.isVisible == true else {
+            barPanel?.contentView = nil; barButtons.removeAll()
+            return
+        }
+        let searchText = searchField.stringValue
+        let hadSearchFocus = isSearching && panel?.isKeyWindow == true
+        let hadFeedback = feedbackPanel?.isVisible == true
+        barPanel?.contentView = nil; barButtons.removeAll()
+        rebuild(); orderPanels()
+        barPanel?.displayIfNeeded(); panel?.displayIfNeeded()
+        if hadSearchFocus {
+            searchField.stringValue = searchText
+            panel?.makeKeyAndOrderFront(nil); panel?.makeFirstResponder(searchField)
+        }
+        if hadFeedback { showFeedback(status) }
+    }
+
+    func setBarPosition(_ position: WorkspaceBarPosition) {
+        defaults.set(position.rawValue, forKey: WorkspaceBarPosition.preferenceKey)
+        guard let screen = NSScreen.screens.first(where: {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID
+        }) else { return }
+        // Move existing panels without rebuilding the menu or its search editor.
+        rebuildBar(on: screen)
+        if let panel { panel.setFrame(overlayFrame(on: screen, height: panel.frame.height), display: true) }
+        if let hint = feedbackPanel, let barPanel {
+            hint.setFrame(NSRect(x: barPanel.frame.minX, y: barPanel.frame.maxY + 8,
+                width: barPanel.frame.width, height: hint.frame.height), display: true)
+        }
+    }
+
     private func loadCatalog() {
         guard catalogTask == nil else { return }
         catalogTask = Task { @MainActor in
@@ -165,7 +235,7 @@ final class WorkspaceLauncher: NSObject, NSSearchFieldDelegate {
     }
 
     func show(on id: CGDirectDisplayID) {
-        guard id != 0, CGDisplayIsActive(id) != 0 else { hide(); return }
+        guard id != 0, CGDisplayIsActive(id) == 1 else { hide(); return }
         pendingQuitAction = nil
         if installedCatalog.isEmpty { loadCatalog() }
         displayID = id
@@ -182,7 +252,6 @@ final class WorkspaceLauncher: NSObject, NSSearchFieldDelegate {
             window.hasShadow = true
             window.sharingType = .readOnly
             window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-            window.appearance = NSAppearance(named: .darkAqua)
             return window
         }
         if barPanel == nil { barPanel = makePanel(AppBranding.name + " 应用栏") }
@@ -224,6 +293,7 @@ final class WorkspaceLauncher: NSObject, NSSearchFieldDelegate {
         leaveSearch()
         pendingQuitAction = nil
         isExpanded = true
+        showsOperations = false
         rebuild()
         orderPanels()
     }
@@ -261,23 +331,21 @@ final class WorkspaceLauncher: NSObject, NSSearchFieldDelegate {
             feedbackPanel = hint
         }
         guard let hint = feedbackPanel else { return }
-        let root = NSView()
-        root.wantsLayer = true
-        root.layer?.backgroundColor = NSColor(calibratedWhite: 0.15, alpha: 0.98).cgColor
-        root.layer?.cornerRadius = 14
+        let root = WorkspaceSurfaceView()
+        root.radius = 14
         let label = NSTextField(wrappingLabelWithString: value)
-        label.font = .systemFont(ofSize: 18, weight: .medium)
-        label.textColor = .white
+        label.font = .systemFont(ofSize: scaled(18), weight: .medium)
+        label.textColor = .labelColor
         label.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(label)
         hint.contentView = root
         NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
-            label.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
+            label.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: scaled(14)),
+            label.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: scaled(-14)),
             label.centerYAnchor.constraint(equalTo: root.centerYAnchor)
         ])
         hint.setFrame(NSRect(x: barPanel.frame.minX, y: barPanel.frame.maxY + 8,
-            width: barPanel.frame.width, height: 72), display: true)
+            width: barPanel.frame.width, height: scaled(72)), display: true)
         root.layoutSubtreeIfNeeded()
         hint.orderFrontRegardless()
         feedbackTask = Task { @MainActor [weak self] in
@@ -364,10 +432,12 @@ final class WorkspaceLauncher: NSObject, NSSearchFieldDelegate {
         let button = LauncherButton(title: title, target: self, action: action)
         button.bezelStyle = .rounded
         button.isBordered = false
-        button.font = .systemFont(ofSize: 16, weight: .medium)
+        button.interfaceScale = menuSize.scale
+        button.iconSize = scaled(18)
+        button.font = .systemFont(ofSize: scaled(16), weight: .medium)
         button.attributedTitle = NSAttributedString(string: title,
-            attributes: [.font: button.font!, .foregroundColor: NSColor.white])
-        button.contentTintColor = .white
+            attributes: [.font: button.font!, .foregroundColor: NSColor.labelColor])
+        button.contentTintColor = .labelColor
         button.imagePosition = .imageLeading
         if let symbol {
             button.setSymbol(symbol)
@@ -381,9 +451,9 @@ final class WorkspaceLauncher: NSObject, NSSearchFieldDelegate {
         let result = button(app.name, action: #selector(openApplication(_:)))
         result.applicationURL = app.url
         result.toolTip = app.name
-        result.iconSize = 26
+        result.iconSize = scaled(26)
         result.image = NSWorkspace.shared.icon(forFile: app.url.path)
-        result.image?.size = NSSize(width: 26, height: 26)
+        result.image?.size = NSSize(width: scaled(26), height: scaled(26))
         result.cell?.lineBreakMode = .byTruncatingTail
         return result
     }
@@ -392,7 +462,7 @@ final class WorkspaceLauncher: NSObject, NSSearchFieldDelegate {
         let row = NSStackView(views: views)
         row.orientation = .horizontal
         row.alignment = .centerY
-        row.spacing = 8
+        row.spacing = scaled(8)
         row.distribution = .fillEqually
         for view in views { view.heightAnchor.constraint(equalTo: row.heightAnchor).isActive = true }
         return row
@@ -400,22 +470,18 @@ final class WorkspaceLauncher: NSObject, NSSearchFieldDelegate {
 
     private func label(_ title: String) -> NSTextField {
         let label = NSTextField(labelWithString: title)
-        label.font = .systemFont(ofSize: 16, weight: .semibold)
-        label.textColor = NSColor.white.withAlphaComponent(0.82)
+        label.font = .systemFont(ofSize: scaled(16), weight: .semibold)
+        label.textColor = .secondaryLabelColor
         return label
     }
 
     private func rebuildBar(on screen: NSScreen) {
         guard let barPanel else { return }
-        let width = min(440, screen.frame.width - 32)
+        let width = min(scaled(440), screen.frame.width - 32)
         if barPanel.contentView == nil || barButtons.isEmpty {
             buttons.removeAll()
-            let root = NSView()
-            root.wantsLayer = true
-            root.layer?.backgroundColor = NSColor(calibratedWhite: 0.11, alpha: 0.97).cgColor
-            root.layer?.cornerRadius = 18
-            root.layer?.borderWidth = 1
-            root.layer?.borderColor = NSColor.white.withAlphaComponent(0.12).cgColor
+            let root = WorkspaceSurfaceView()
+            root.radius = 18
             let stack = NSStackView()
             stack.orientation = .vertical
             stack.alignment = .leading
@@ -428,34 +494,34 @@ final class WorkspaceLauncher: NSObject, NSSearchFieldDelegate {
             switchDivider.boxType = .separator
             let previous = button("切换", symbol: "arrow.left.arrow.right", action: #selector(switchPreviousPressed))
             previous.toolTip = "切回上一个工作区应用"
-            let minimize = button("最小化", action: #selector(minimizePressed))
+            let minimize = button("最小化", symbol: "minus", action: #selector(minimizePressed))
             let compact = NSStackView(views: [apps, divider, previous, switchDivider, minimize])
             for view in compact.arrangedSubviews { view.translatesAutoresizingMaskIntoConstraints = false }
             compact.orientation = .horizontal
             compact.alignment = .centerY
-            compact.spacing = 12
+            compact.spacing = scaled(12)
             apps.widthAnchor.constraint(equalTo: minimize.widthAnchor).isActive = true
             previous.widthAnchor.constraint(equalTo: minimize.widthAnchor).isActive = true
             // Fix the touch width explicitly: AppKit can resize a borderless
             // panel to its buttons' intrinsic widths during activation.
-            barButtonWidthConstraint = apps.widthAnchor.constraint(equalToConstant: (width - 74) / 3)
+            barButtonWidthConstraint = apps.widthAnchor.constraint(equalToConstant: (width - scaled(74)) / 3)
             barButtonWidthConstraint?.isActive = true
             apps.heightAnchor.constraint(equalTo: compact.heightAnchor).isActive = true
-            divider.widthAnchor.constraint(equalToConstant: 1).isActive = true
-            divider.heightAnchor.constraint(equalToConstant: 36).isActive = true
-            switchDivider.widthAnchor.constraint(equalToConstant: 1).isActive = true
-            switchDivider.heightAnchor.constraint(equalToConstant: 36).isActive = true
+            divider.widthAnchor.constraint(equalToConstant: scaled(1)).isActive = true
+            divider.heightAnchor.constraint(equalToConstant: scaled(36)).isActive = true
+            switchDivider.widthAnchor.constraint(equalToConstant: scaled(1)).isActive = true
+            switchDivider.heightAnchor.constraint(equalToConstant: scaled(36)).isActive = true
             minimize.heightAnchor.constraint(equalTo: compact.heightAnchor).isActive = true
             previous.heightAnchor.constraint(equalTo: compact.heightAnchor).isActive = true
             stack.addArrangedSubview(compact)
             compact.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-            compact.heightAnchor.constraint(equalToConstant: 56).isActive = true
+            compact.heightAnchor.constraint(equalToConstant: scaled(56)).isActive = true
             barPanel.contentView = root
             NSLayoutConstraint.activate([
-                stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
-                stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
-                stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 12),
-                stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12)
+                stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: scaled(12)),
+                stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: scaled(-12)),
+                stack.topAnchor.constraint(equalTo: root.topAnchor, constant: scaled(12)),
+                stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: scaled(-12))
             ])
             barButtons = buttons
         }
@@ -465,16 +531,17 @@ final class WorkspaceLauncher: NSObject, NSSearchFieldDelegate {
             toggle.setSymbol(isExpanded ? "chevron.down" : "square.grid.2x2")
             toggle.needsDisplay = true
         }
-        barButtonWidthConstraint?.constant = (width - 74) / 3
-        barPanel.setFrame(NSRect(x: screen.frame.minX + 16, y: screen.frame.minY + 24,
-            width: width, height: 80), display: true)
+        barButtonWidthConstraint?.constant = (width - scaled(74)) / 3
+        barPanel.setFrame(NSRect(x: barPosition.originX(in: screen.frame, width: width), y: screen.frame.minY + 24,
+            width: width, height: scaled(80)), display: true)
         barPanel.contentView?.layoutSubtreeIfNeeded()
     }
 
     private func overlayFrame(on screen: NSScreen, height: CGFloat) -> NSRect {
-        NSRect(x: screen.frame.minX + 16,
-            y: (barPanel?.frame.maxY ?? screen.frame.minY + 104) + 8,
-            width: min(640, screen.frame.width - 32), height: height)
+        let width = min(scaled(640), screen.frame.width - 32)
+        return NSRect(x: barPosition.originX(in: screen.frame, width: width),
+            y: (barPanel?.frame.maxY ?? screen.frame.minY + 24 + scaled(80)) + 8,
+            width: width, height: height)
     }
 
     private func rebuild() {
@@ -490,28 +557,24 @@ final class WorkspaceLauncher: NSObject, NSSearchFieldDelegate {
         }
         if isSearching { rebuildSearch(on: screen); return }
         statusLabel = nil
-        let root = NSView()
-        root.wantsLayer = true
-        root.layer?.backgroundColor = NSColor(calibratedWhite: 0.11, alpha: 0.97).cgColor
-        root.layer?.cornerRadius = 18
-        root.layer?.borderWidth = 1
-        root.layer?.borderColor = NSColor.white.withAlphaComponent(0.12).cgColor
+        let root = WorkspaceSurfaceView()
+        root.radius = 18
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 10
+        stack.spacing = scaled(10)
         stack.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(stack)
-        var height: CGFloat = 24
+        var height: CGFloat = scaled(24)
         func add(_ view: NSView, _ itemHeight: CGFloat) {
-            if !stack.arrangedSubviews.isEmpty { height += 10 }
-            height += itemHeight
+            if !stack.arrangedSubviews.isEmpty { height += scaled(10) }
+            height += scaled(itemHeight)
             stack.addArrangedSubview(view)
             view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-            view.heightAnchor.constraint(equalToConstant: itemHeight).isActive = true
+            view.heightAnchor.constraint(equalToConstant: scaled(itemHeight)).isActive = true
         }
         let heading = NSTextField(labelWithString: pendingQuitAction == nil ? AppBranding.name + " · 工作区" : "退出应用")
-        heading.font = .systemFont(ofSize: 18, weight: .semibold)
+        heading.font = .systemFont(ofSize: scaled(18), weight: .semibold)
         add(heading, 24)
         func group(_ title: String, apps: [DesktopApplication], columns: Int = 2) {
             guard !apps.isEmpty else { return }
@@ -525,27 +588,38 @@ final class WorkspaceLauncher: NSObject, NSSearchFieldDelegate {
         }
         if let action = pendingQuitAction {
             let question = NSTextField(wrappingLabelWithString: "退出「\(action.applicationName)」？")
-            question.font = .systemFont(ofSize: 18, weight: .semibold)
+            question.font = .systemFont(ofSize: scaled(18), weight: .semibold)
             add(question, 48)
             let help = NSTextField(wrappingLabelWithString: "未保存的内容按应用提示处理。")
-            help.font = .systemFont(ofSize: 16)
-            help.textColor = NSColor.white.withAlphaComponent(0.75)
+            help.font = .systemFont(ofSize: scaled(16))
+            help.textColor = .secondaryLabelColor
             add(help, 24)
             add(row([button("取消", action: #selector(cancelQuitPressed)),
                 button("确认退出", action: #selector(confirmQuitPressed))]), 56)
         } else {
+            let appsTab = button("应用", symbol: "square.grid.2x2", action: #selector(applicationsTabPressed))
+            let operationsTab = button("窗口与快捷", symbol: "command", action: #selector(operationsTabPressed))
+            appsTab.selected = !showsOperations
+            operationsTab.selected = showsOperations
+            appsTab.identifier = NSUserInterfaceItemIdentifier("zhangzhuo-menu-applications")
+            operationsTab.identifier = NSUserInterfaceItemIdentifier("zhangzhuo-menu-operations")
+            appsTab.setAccessibilityValue(!showsOperations ? "已选择" : "")
+            operationsTab.setAccessibilityValue(showsOperations ? "已选择" : "")
+            add(row([appsTab, operationsTab]), 48)
+            if !showsOperations {
             let catalog = applications()
             let sections = preferences.sections(catalog: catalog,
                 recent: workspaceApplications() + commonApplications(catalog))
             group("固定应用", apps: sections.pinned)
-            group("最近应用", apps: sections.recent, columns: 3)
-            add(row([button("更多应用", symbol: "square.grid.2x2", action: #selector(moreApplications(_:)))]), 56)
+            group("最近应用", apps: sections.recent, columns: menuSize == .large ? 2 : 3)
+            add(row([button("更多应用", symbol: "magnifyingglass", action: #selector(moreApplications(_:)))]), 56)
+            } else {
             let custom = shortcuts.enabledButtons
             if !custom.isEmpty {
                 add(label("快捷按钮"), 24)
                 for offset in stride(from: 0, to: custom.count, by: 2) {
                     var cells: [NSView] = custom[offset..<min(offset + 2, custom.count)].map { item in
-                        let result = button(item.name, action: #selector(shortcutPressed(_:)))
+                        let result = button(item.name, symbol: "command", action: #selector(shortcutPressed(_:)))
                         result.shortcutID = item.id
                         result.toolTip = "\(item.name) · \(item.stroke.title) · \(item.scope.title)"
                         result.setAccessibilityLabel(item.name)
@@ -556,17 +630,13 @@ final class WorkspaceLauncher: NSObject, NSSearchFieldDelegate {
                     add(row(cells), 56)
                 }
             }
-            let functions = NSView()
-            functions.wantsLayer = true
-            functions.layer?.backgroundColor = NSColor(calibratedWhite: 0.16, alpha: 1).cgColor
-            functions.layer?.cornerRadius = 12
-            functions.layer?.borderWidth = 1
-            functions.layer?.borderColor = NSColor.white.withAlphaComponent(0.08).cgColor
-            let functionTitle = label("快捷操作")
-            functionTitle.font = .systemFont(ofSize: 16, weight: .semibold)
-            let transferActions = row([button("移入当前 App", action: #selector(moveCurrentPressed)),
-                button("送回主屏", action: #selector(sendWindowHomePressed))])
-            let windowActions = row([button("适配窗口", action: #selector(fitPressed)),
+            let functions = WorkspaceSurfaceView()
+            functions.radius = 12
+            let functionTitle = label("窗口操作")
+            functionTitle.font = .systemFont(ofSize: scaled(16), weight: .semibold)
+            let transferActions = row([button("移入当前 App", symbol: "arrow.down.forward.square", action: #selector(moveCurrentPressed)),
+                button("送回主屏", symbol: "display", action: #selector(sendWindowHomePressed))])
+            let windowActions = row([button("适配窗口", symbol: "arrow.up.left.and.arrow.down.right", action: #selector(fitPressed)),
                 button("关闭窗口", action: #selector(closePressed)),
                 button("退出应用…", action: #selector(quitPressed))])
             let zoom = row([button("⌘－", action: #selector(zoomOutPressed)),
@@ -575,29 +645,30 @@ final class WorkspaceLauncher: NSObject, NSSearchFieldDelegate {
             let functionStack = NSStackView(views: [functionTitle, transferActions, windowActions, zoom])
             functionStack.orientation = .vertical
             functionStack.alignment = .leading
-            functionStack.spacing = 8
+            functionStack.spacing = scaled(8)
             functionStack.translatesAutoresizingMaskIntoConstraints = false
             functions.addSubview(functionStack)
             NSLayoutConstraint.activate([
-                functionStack.leadingAnchor.constraint(equalTo: functions.leadingAnchor, constant: 12),
-                functionStack.trailingAnchor.constraint(equalTo: functions.trailingAnchor, constant: -12),
-                functionStack.topAnchor.constraint(equalTo: functions.topAnchor, constant: 12),
-                functionStack.bottomAnchor.constraint(equalTo: functions.bottomAnchor, constant: -12),
+                functionStack.leadingAnchor.constraint(equalTo: functions.leadingAnchor, constant: scaled(12)),
+                functionStack.trailingAnchor.constraint(equalTo: functions.trailingAnchor, constant: scaled(-12)),
+                functionStack.topAnchor.constraint(equalTo: functions.topAnchor, constant: scaled(12)),
+                functionStack.bottomAnchor.constraint(equalTo: functions.bottomAnchor, constant: scaled(-12)),
                 functionTitle.widthAnchor.constraint(equalTo: functionStack.widthAnchor),
-                functionTitle.heightAnchor.constraint(equalToConstant: 24),
+                functionTitle.heightAnchor.constraint(equalToConstant: scaled(24)),
                 transferActions.widthAnchor.constraint(equalTo: functionStack.widthAnchor),
-                transferActions.heightAnchor.constraint(equalToConstant: 56),
+                transferActions.heightAnchor.constraint(equalToConstant: scaled(56)),
                 windowActions.widthAnchor.constraint(equalTo: functionStack.widthAnchor),
-                windowActions.heightAnchor.constraint(equalToConstant: 56),
+                windowActions.heightAnchor.constraint(equalToConstant: scaled(56)),
                 zoom.widthAnchor.constraint(equalTo: functionStack.widthAnchor),
-                zoom.heightAnchor.constraint(equalToConstant: 56)
+                zoom.heightAnchor.constraint(equalToConstant: scaled(56))
             ])
             add(functions, 240)
             let tip = NSTextField(wrappingLabelWithString: status)
-            tip.font = .systemFont(ofSize: 16)
-            tip.textColor = NSColor.white.withAlphaComponent(0.75)
+            tip.font = .systemFont(ofSize: scaled(16))
+            tip.textColor = .secondaryLabelColor
             statusLabel = tip
             add(tip, 44)
+            }
         }
         panel.contentView = root
         var availableHeight = max(180, screen.frame.maxY - 24 - overlayFrame(on: screen, height: 0).minY)
@@ -624,18 +695,21 @@ final class WorkspaceLauncher: NSObject, NSSearchFieldDelegate {
             container = document
         }
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 12),
-            stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -12),
-            stack.topAnchor.constraint(equalTo: container.topAnchor, constant: 12),
-            stack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -12)
+            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: scaled(12)),
+            stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: scaled(-12)),
+            stack.topAnchor.constraint(equalTo: container.topAnchor, constant: scaled(12)),
+            stack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: scaled(-12))
         ])
         panel.setFrame(overlayFrame(on: screen, height: min(height, availableHeight)), display: true)
         root.layoutSubtreeIfNeeded()
+        root.needsDisplay = true; root.displayIfNeeded()
     }
 
     @objc private func togglePressed() {
         if isExpanded { collapse() } else { expand() }
     }
+    @objc private func applicationsTabPressed() { showsOperations = false; rebuild(); orderPanels() }
+    @objc private func operationsTabPressed() { showsOperations = true; rebuild(); orderPanels() }
     @objc private func fitPressed() { onFitWindow?() }
     @objc private func minimizePressed() { onMinimizeWindow?() }
     @objc private func switchPreviousPressed() { onSwitchPreviousApplication?() }
@@ -697,26 +771,24 @@ final class WorkspaceLauncher: NSObject, NSSearchFieldDelegate {
     private func rebuildSearch(on screen: NSScreen) {
         guard let panel else { return }
         buttons = barButtons; statusLabel = nil
-        let root = NSView()
-        root.wantsLayer = true
-        root.layer?.backgroundColor = NSColor(calibratedWhite: 0.11, alpha: 0.97).cgColor
-        root.layer?.cornerRadius = 18
+        let root = WorkspaceSurfaceView()
+        root.radius = 18
         let title = label("搜索应用")
-        title.font = .systemFont(ofSize: 18, weight: .semibold)
+        title.font = .systemFont(ofSize: scaled(18), weight: .semibold)
         let back = button("返回", symbol: "chevron.left", action: #selector(returnFromSearch))
         let header = NSStackView(views: [title, NSView(), back])
         header.orientation = .horizontal; header.alignment = .centerY
-        back.widthAnchor.constraint(equalToConstant: 112).isActive = true
+        back.widthAnchor.constraint(equalToConstant: scaled(112)).isActive = true
         back.heightAnchor.constraint(equalTo: header.heightAnchor).isActive = true
         searchField.controlSize = .large
-        searchField.font = .systemFont(ofSize: 22)
+        searchField.font = .systemFont(ofSize: scaled(22))
         searchField.isBezeled = false
         searchField.drawsBackground = false
         (searchField.cell as? NSSearchFieldCell)?.searchButtonCell = nil
         searchField.focusRingType = .none
         searchField.placeholderAttributedString = NSAttributedString(string: "输入应用名搜索", attributes: [
-            .font: NSFont.systemFont(ofSize: 22),
-            .foregroundColor: NSColor.white.withAlphaComponent(0.65)
+            .font: NSFont.systemFont(ofSize: scaled(22)),
+            .foregroundColor: NSColor.placeholderTextColor
         ])
         searchField.delegate = self
         searchField.target = nil; searchField.action = nil
@@ -725,45 +797,43 @@ final class WorkspaceLauncher: NSObject, NSSearchFieldDelegate {
         searchField.identifier = NSUserInterfaceItemIdentifier("loupe-app-search")
         let searchBox = LauncherSearchBox()
         searchBox.field = searchField
-        searchBox.wantsLayer = true
-        searchBox.layer?.cornerRadius = 12
-        searchBox.layer?.backgroundColor = NSColor(calibratedWhite: 0.19, alpha: 1).cgColor
-        searchBox.layer?.borderWidth = 1
-        searchBox.layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
+        searchBox.radius = 12
+        searchBox.fillColor = .textBackgroundColor
+        searchField.textColor = .labelColor
         searchField.translatesAutoresizingMaskIntoConstraints = false
         searchBox.addSubview(searchField)
         NSLayoutConstraint.activate([
-            searchField.leadingAnchor.constraint(equalTo: searchBox.leadingAnchor, constant: 12),
-            searchField.trailingAnchor.constraint(equalTo: searchBox.trailingAnchor, constant: -12),
+            searchField.leadingAnchor.constraint(equalTo: searchBox.leadingAnchor, constant: scaled(12)),
+            searchField.trailingAnchor.constraint(equalTo: searchBox.trailingAnchor, constant: scaled(-12)),
             searchField.centerYAnchor.constraint(equalTo: searchBox.centerYAnchor),
-            searchField.heightAnchor.constraint(equalToConstant: 40)
+            searchField.heightAnchor.constraint(equalToConstant: scaled(40))
         ])
         let summary = label("")
-        summary.font = .systemFont(ofSize: 20)
+        summary.font = .systemFont(ofSize: scaled(20))
         summary.maximumNumberOfLines = 2
         searchSummary = summary
         let grid = NSStackView()
-        grid.orientation = .vertical; grid.alignment = .leading; grid.spacing = 8
+        grid.orientation = .vertical; grid.alignment = .leading; grid.spacing = scaled(8)
         searchGrid = grid
         let tip = label("点选打开；回车打开首项")
-        tip.font = .systemFont(ofSize: 18)
+        tip.font = .systemFont(ofSize: scaled(18))
         let stack = NSStackView(views: [header, searchBox, summary, grid, tip])
-        stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 10
+        stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = scaled(10)
         stack.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
-            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
-            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 12),
-            stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12),
-            header.heightAnchor.constraint(equalToConstant: 56),
-            searchBox.heightAnchor.constraint(equalToConstant: 64),
-            summary.heightAnchor.constraint(equalToConstant: 48),
-            grid.heightAnchor.constraint(equalToConstant: 184),
-            tip.heightAnchor.constraint(equalToConstant: 26)
+            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: scaled(12)),
+            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: scaled(-12)),
+            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: scaled(12)),
+            stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: scaled(-12)),
+            header.heightAnchor.constraint(equalToConstant: scaled(56)),
+            searchBox.heightAnchor.constraint(equalToConstant: scaled(64)),
+            summary.heightAnchor.constraint(equalToConstant: scaled(48)),
+            grid.heightAnchor.constraint(equalToConstant: scaled(184)),
+            tip.heightAnchor.constraint(equalToConstant: scaled(26))
         ] + stack.arrangedSubviews.map { $0.widthAnchor.constraint(equalTo: stack.widthAnchor) })
         panel.contentView = root
-        panel.setFrame(overlayFrame(on: screen, height: 442), display: true)
+        panel.setFrame(overlayFrame(on: screen, height: scaled(442)), display: true)
         updateSearchResults()
         root.layoutSubtreeIfNeeded()
     }
@@ -796,7 +866,7 @@ final class WorkspaceLauncher: NSObject, NSSearchFieldDelegate {
             let item = row(cells)
             grid.addArrangedSubview(item)
             item.widthAnchor.constraint(equalTo: grid.widthAnchor).isActive = true
-            item.heightAnchor.constraint(equalToConstant: 56).isActive = true
+            item.heightAnchor.constraint(equalToConstant: scaled(56)).isActive = true
         }
         panel?.contentView?.layoutSubtreeIfNeeded()
     }
@@ -852,7 +922,7 @@ final class WorkspaceLauncher: NSObject, NSSearchFieldDelegate {
                 "windowID": window.windowNumber,
                 "width": Double(button.bounds.width), "height": Double(button.bounds.height),
                 "contentFits": ceil((button.title as NSString).size(withAttributes: [.font: button.font!]).width)
-                    + (button.image == nil ? 0 : button.iconSize + 8) + 24 <= button.bounds.width,
+                    + (button.image == nil ? 0 : button.iconSize + scaled(8)) + scaled(24) <= button.bounds.width,
                 "app": button.applicationURL?.path ?? "", "shortcutID": button.shortcutID?.uuidString ?? ""]
         }
         func windowInfo(_ window: LauncherPanel, role: String) -> [String: Any] {
@@ -861,7 +931,9 @@ final class WorkspaceLauncher: NSObject, NSSearchFieldDelegate {
                 "isKeyWindow": window.isKeyWindow]
         }
         let activePanel = isExpanded && panel.isVisible ? panel : barPanel
-        return ["visible": barPanel.isVisible, "expanded": isExpanded,
+        return ["visible": barPanel.isVisible, "expanded": isExpanded, "barPosition": barPosition.rawValue, "menuSize": menuSize.rawValue,
+            "barAppearance": barPanel.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua])?.rawValue ?? "",
+            "menuAppearance": panel.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua])?.rawValue ?? "",
             "status": status, "feedbackVisible": feedbackPanel?.isVisible ?? false,
             "feedbackFrame": feedbackPanel.map { NSStringFromRect($0.frame) } ?? "",
             "feedbackIgnoresMouse": feedbackPanel?.ignoresMouseEvents ?? false,
@@ -877,6 +949,7 @@ final class WorkspaceLauncher: NSObject, NSSearchFieldDelegate {
             "frame": NSStringFromRect(activePanel.frame), "canBecomeKey": activePanel.canBecomeKey,
             "barFrame": NSStringFromRect(barPanel.frame), "overlayFrame": NSStringFromRect(panel.frame),
             "overlayVisible": panel.isVisible,
+            "menuPage": showsOperations ? "operations" : "applications",
             "overlayClearsBar": !panel.isVisible || panel.frame.minY >= barPanel.frame.maxY + 8,
             "panels": [windowInfo(barPanel, role: "bar"), windowInfo(panel, role: "overlay")],
             "barButtons": barButtons.compactMap(buttonInfo),

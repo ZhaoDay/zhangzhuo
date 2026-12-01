@@ -2,7 +2,7 @@ import AppKit
 
 func moveShortcutPointerToWorkspace(_ displayID: CGDirectDisplayID) throws {
     let bounds = CGDisplayBounds(displayID)
-    guard displayID != 0, CGDisplayIsActive(displayID) != 0, !bounds.isEmpty,
+    guard displayID != 0, CGDisplayIsActive(displayID) == 1, !bounds.isEmpty,
           let cursor = CGEvent(source: nil)?.location else {
         throw desktopError("工作区不可用，请重试。")
     }

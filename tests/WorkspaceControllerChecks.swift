@@ -5,6 +5,130 @@ import UniformTypeIdentifiers
 
 @MainActor
 extension WorkspaceController {
+    func captureConsoleWindow(_ target: NSWindow, to file: URL) async -> Bool {
+        target.contentView?.layoutSubtreeIfNeeded(); target.displayIfNeeded()
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
+              let captured = content.windows.first(where: { Int($0.windowID) == target.windowNumber && $0.owningApplication?.processID == getpid() }) else { return false }
+        let filter = SCContentFilter(desktopIndependentWindow: captured)
+        let config = SCStreamConfiguration()
+        config.width = Int(captured.frame.width * CGFloat(filter.pointPixelScale))
+        config.height = Int(captured.frame.height * CGFloat(filter.pointPixelScale)); config.showsCursor = false
+        guard let image = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config),
+              let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { return false }
+        do { try data.write(to: file); return true } catch { return false }
+    }
+
+    func verifyLargePreview(fixture: NSRunningApplication?, output: URL) async -> [String: Bool] {
+        var checks: [String: Bool] = [:]
+        let directory = output.deletingLastPathComponent().appendingPathComponent("large-preview")
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        func pause(_ ms: UInt64) async { try? await Task.sleep(nanoseconds: ms * 1_000_000) }
+        func wait(_ condition: () -> Bool) async -> Bool {
+            for _ in 0..<100 { if condition() { return true }; await pause(50) }; return condition()
+        }
+        let savedCursor = CGEvent(source: nil)?.location ?? .zero
+        defer { CGWarpMouseCursorPosition(savedCursor) }
+        func fixtureState() -> [String: Any] {
+            (try? Data(contentsOf: output.deletingLastPathComponent().appendingPathComponent("preview-fixture.json")))
+                .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+        }
+        func find(_ element: AXUIElement, title: String, depth: Int = 0) -> AXUIElement? {
+            guard depth < 15 else { return nil }
+            if [axValue(element, kAXTitleAttribute) as? String, axValue(element, kAXDescriptionAttribute) as? String].contains(title) { return element }
+            for child in (axValue(element, kAXChildrenAttribute) as? [AXUIElement]) ?? [] {
+                if let match = find(child, title: title, depth: depth + 1) { return match }
+            }; return nil
+        }
+        func click(_ element: AXUIElement) -> Bool {
+            guard let target = axFrame(element), let frame = canvas.videoFrame, let host = canvas.window else { return false }
+            resetZoom(); canvas.displayIfNeeded()
+            let w = CGFloat(CVPixelBufferGetWidth(frame.pixels)), h = CGFloat(CVPixelBufferGetHeight(frame.pixels))
+            let scale = min(canvas.bounds.width / w, canvas.bounds.height / h)
+            let point = NSPoint(x: (canvas.bounds.width - w * scale) / 2 + (target.midX - virtualBounds.minX) / virtualBounds.width * w * scale,
+                y: (canvas.bounds.height - h * scale) / 2 + (target.midY - virtualBounds.minY) / virtualBounds.height * h * scale)
+            guard canvas.bounds.contains(point) else { return false }
+            host.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
+            let location = canvas.convert(point, to: nil)
+            guard let down = NSEvent.mouseEvent(with: .leftMouseDown, location: location, modifierFlags: [], timestamp: 0,
+                windowNumber: host.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1),
+                let up = NSEvent.mouseEvent(with: .leftMouseUp, location: location, modifierFlags: [], timestamp: 0.05,
+                windowNumber: host.windowNumber, context: nil, eventNumber: 2, clickCount: 1, pressure: 0) else { return false }
+            canvas.mouseDown(with: down); canvas.mouseUp(with: up); return true
+        }
+        let button = fixture.flatMap { axWindow(pid: $0.processIdentifier) }.flatMap { find($0, title: "Preview click") }
+        let input = fixture.flatMap { axWindow(pid: $0.processIdentifier) }.flatMap { find($0, title: "Preview input") }
+        checks["consolePreviewUsesAvailableHeight"] = canvas.bounds.height > 400
+        let originalHeight = canvas.bounds.height
+        let consoleSize = window.frame.size
+        var geometry: [String: Any] = ["initialWindow": NSStringFromRect(window.frame), "initialCanvas": NSStringFromRect(canvas.frame), "initialPage": NSStringFromRect(consolePreviewPage!.frame)]
+        window.setContentSize(NSSize(width: 920, height: 560)); window.contentView?.layoutSubtreeIfNeeded()
+        geometry["smallWindow"] = NSStringFromRect(window.frame); geometry["smallCanvas"] = NSStringFromRect(canvas.frame)
+        checks["previewResizesWithConsole"] = canvas.bounds.height < originalHeight && canvas.bounds.height > 270
+        window.setFrame(NSRect(origin: window.frame.origin, size: consoleSize), display: true)
+        let consoleClick = button.map(click) == true
+        checks["consoleCanvasClickReachesFixture"] = await wait { consoleClick && fixtureState()["previewClicks"] as? Int == 1 }
+        checks["consoleLivePreviewCaptured"] = await captureConsoleWindow(window, to: directory.appendingPathComponent("console-live.png"))
+        let originalCapture = streamer
+        previewWindowButton?.performClick(nil)
+        checks["detachedPreviewReusesCaptureAndCanvas"] = streamer === originalCapture && canvas.window === previewWindow && !previewWindowClosed
+        guard let detached = previewWindow else { checks["detachedWindowExists"] = false; return checks }
+        detached.contentView?.layoutSubtreeIfNeeded()
+        geometry["detachedWindow"] = NSStringFromRect(detached.frame); geometry["detachedCanvas"] = NSStringFromRect(canvas.frame)
+        if let data = try? JSONSerialization.data(withJSONObject: geometry, options: [.prettyPrinted, .sortedKeys]) { try? data.write(to: directory.appendingPathComponent("geometry.json")) }
+        checks["detachedPreviewIsLarger"] = canvas.bounds.height > originalHeight
+        let size = detached.frame.size
+        detached.setContentSize(NSSize(width: 680, height: 700)); detached.contentView?.layoutSubtreeIfNeeded()
+        checks["detachedPreviewResizes"] = canvas.bounds.width > 600 && canvas.bounds.height > 500
+        detached.setFrame(NSRect(origin: detached.frame.origin, size: size), display: true)
+        let detachedClick = button.map(click) == true
+        checks["detachedCanvasClickReachesFixture"] = await wait { detachedClick && fixtureState()["previewClicks"] as? Int == 2 }
+        checks["detachedInputClick"] = input.map(click) == true
+        await pause(250)
+        if let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: detached.windowNumber, context: nil, characters: "Preview输入🙂", charactersIgnoringModifiers: "Preview输入🙂", isARepeat: false, keyCode: 0) {
+            canvas.keyDown(with: event)
+        }
+        checks["detachedCanvasKeyboardReachesFixture"] = await wait { fixtureState()["previewText"] as? String == "Preview输入🙂" }
+        zoomIn(); checks["detachedZoomWorks"] = canvas.zoomScale > 1 && zoomLabel.stringValue == "125%"
+        resetZoom(); checks["detachedZoomResets"] = canvas.zoomScale == 1 && zoomLabel.stringValue == "100%"
+        for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", NSAppearance.Name.darkAqua)] {
+            detached.appearance = NSAppearance(named: appearance)
+            checks["detached\(name)Captured"] = await captureConsoleWindow(detached, to: directory.appendingPathComponent("detached-\(name).png"))
+        }
+        detached.appearance = nil
+        consoleNavigation[.pinned]?.performClick(nil)
+        checks["settingsNavigationKeepsDetachedCapture"] = streamer === originalCapture && previewIsVisible
+        window.miniaturize(nil); await pause(200)
+        checks["consoleMinimizationKeepsDetachedCapture"] = streamer === originalCapture
+        window.deminiaturize(nil)
+        _ = await wait { !window.isMiniaturized && window.isVisible }
+        await pause(250)
+        window.performClose(nil)
+        checks["consoleCloseKeepsDetachedCapture"] = await wait { streamer === originalCapture && !window.isVisible }
+        detached.miniaturize(nil)
+        checks["detachedMinimizationStopsResources"] = await wait { streamer == nil && client == nil && timer == nil && previewTask == nil }
+        detached.deminiaturize(nil)
+        checks["detachedRestoreResumesCapture"] = await wait { streamer != nil && canvas.videoFrame != nil }
+        NSApp.hide(nil)
+        checks["hidingAppStopsDetachedCapture"] = await wait { NSApp.isHidden && streamer == nil && timer == nil && previewTask == nil }
+        NSApp.unhide(nil)
+        checks["unhidingAppResumesDetachedCapture"] = await wait { !NSApp.isHidden && streamer != nil && canvas.videoFrame != nil }
+        detached.performClose(nil)
+        checks["closingAllPreviewHostsStopsResources"] = await wait { streamer == nil && client == nil && timer == nil && previewTask == nil }
+        checks["closingDetachedReturnsCanvasToConsole"] = previewWindowClosed && canvas.window === window
+        show(); await pause(150)
+        checks["reopeningSettingsDoesNotCapture"] = streamer == nil && consolePage == .pinned
+        consoleNavigation[.preview]?.performClick(nil)
+        checks["returningToConsolePreviewResumesCapture"] = await wait { streamer != nil && canvas.videoFrame != nil }
+        let resumed = streamer
+        previewWindowButton?.performClick(nil)
+        checks["reopeningDetachedUsesSameWindow"] = previewWindow === detached && streamer === resumed
+        returnPreviewToConsole()
+        checks["returnButtonKeepsSingleCapture"] = streamer === resumed && canvas.window === window && consolePage == .preview && previewDetachedMessage?.isHidden == true
+        return checks
+    }
+
     func beginLaunchTest() {
         launchTestStarted = true
         let document = cache.appendingPathComponent("Loupe-\(cache.lastPathComponent).txt")
@@ -47,6 +171,64 @@ extension WorkspaceController {
         }
         state.stringValue = passed ? "真实 App 自测通过 · 点击 / 中文 / 缩放" : "真实 App 自测失败：\(message)"
         print("desktop app self-test: \(passed ? "PASS" : "FAIL") \(message)")
+    }
+
+    func verifyConsolePresentation(output: URL) async -> [String: Bool] {
+        var checks: [String: Bool] = [:]
+        let directory = output.deletingLastPathComponent().appendingPathComponent("console-ui")
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        func descendants(_ view: NSView) -> [NSView] {
+            guard !view.isHidden else { return [] }; return [view] + view.subviews.flatMap(descendants)
+        }
+        let savedAppearance = window.appearance
+        let savedSize = window.frame.size
+        var frames: [String: String] = ["initial": NSStringFromRect(window.frame)]
+        for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", NSAppearance.Name.darkAqua)] {
+            window.appearance = NSAppearance(named: appearance)
+            for page in WorkspaceConsolePage.allCases {
+                consoleNavigation[page]?.performClick(nil)
+                window.contentView?.layoutSubtreeIfNeeded()
+                frames["\(name)-\(page.rawValue)"] = NSStringFromRect(window.frame)
+                checks["\(name)Page\(page.rawValue)Navigation"] = consolePage == page &&
+                    consolePageViews.filter { !$0.value.isHidden }.count == 1 && consoleNavigation[page]?.selected == true
+                checks["\(name)Page\(page.rawValue)WindowSize"] = window.contentView.map { $0.bounds.width >= 760 && $0.bounds.height >= 538 } ?? false
+                window.displayIfNeeded()
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                if let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
+                   let captured = content.windows.first(where: { Int($0.windowID) == self.window.windowNumber && $0.owningApplication?.processID == getpid() }) {
+                    let filter = SCContentFilter(desktopIndependentWindow: captured)
+                    let config = SCStreamConfiguration()
+                    config.width = Int(captured.frame.width * CGFloat(filter.pointPixelScale))
+                    config.height = Int(captured.frame.height * CGFloat(filter.pointPixelScale)); config.showsCursor = false
+                    if let image = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config),
+                       let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) {
+                        try? data.write(to: directory.appendingPathComponent("\(name)-\(page.rawValue).png"))
+                        checks["\(name)Page\(page.rawValue)Captured"] = true
+                    } else { checks["\(name)Page\(page.rawValue)Captured"] = false }
+                } else { checks["\(name)Page\(page.rawValue)Captured"] = false }
+            }
+        }
+        window.appearance = savedAppearance
+        window.setContentSize(NSSize(width: 760, height: 560))
+        for page in WorkspaceConsolePage.allCases {
+            consoleNavigation[page]?.performClick(nil); window.contentView?.layoutSubtreeIfNeeded()
+            let view = consolePageViews[page]!
+            checks["minimumSizePage\(page.rawValue)FitsHorizontally"] = descendants(view).filter { $0 is NSControl }.allSatisfy {
+                let frame = $0.convert($0.bounds, to: view)
+                return frame.width > 0 && frame.minX >= -2 && frame.maxX <= view.bounds.width + 2
+            }
+        }
+        window.setFrame(NSRect(origin: window.frame.origin, size: savedSize), display: true)
+        frames["restored-before-select"] = NSStringFromRect(window.frame)
+        consoleNavigation[.workspace]?.performClick(nil)
+        frames["restored-after-select"] = NSStringFromRect(window.frame)
+        if let data = try? JSONSerialization.data(withJSONObject: frames, options: [.prettyPrinted, .sortedKeys]) { try? data.write(to: directory.appendingPathComponent("window-frames.json")) }
+        checks["consoleUsesSystemAppearance"] = window.appearance == nil
+        checks["consoleHasReadableDescription"] = consoleDetail.font?.pointSize == 14
+        checks["consoleHasDistinctToDeskRecoveryAction"] = toDeskButton?.identifier?.rawValue == "zhangzhuo-todesk-restart"
+            && toDeskButton?.action == #selector(restartToDesk)
+        checks["recoveryIsNotStartedByNavigation"] = toDeskTask == nil && oppoTask == nil
+        return checks
     }
 
     func runPreviewLifecycleTest(output: URL) async {
@@ -93,11 +275,24 @@ extension WorkspaceController {
         NSApp.sendAction(frameRate.action!, to: frameRate.target, from: frameRate)
         checks["defaultPowerOn"] = !previewEnabled && powerSwitch.state == .on
         checks["defaultHasNoCaptureOrPolling"] = streamer == nil && client == nil && server == nil && timer == nil && demoPID == nil
+        checks.merge(await verifyConsolePresentation(output: output), uniquingKeysWith: { _, new in new })
         snapshot("default-power")
         // No OPPO service operation is invoked by this test.
+        checks["previewInitiallyInactive"] = consolePage == .workspace && !previewIsVisible
         clickPower(false)
+        await pause(250)
+        checks["enablingPreviewOutsidePreviewPageDoesNotCapture"] = streamer == nil && client == nil && timer == nil
+        consoleNavigation[.preview]?.performClick(nil)
         checks["tenFPSPreviewStarts"] = await wait { streamer != nil && canvas.videoFrame != nil && activePreviewFPS == 10 }
         snapshot("ten-fps")
+        consoleNavigation[.workspace]?.performClick(nil)
+        checks["leavingPreviewStopsCapture"] = await wait { streamer == nil && client == nil && timer == nil && previewTask == nil }
+        consoleNavigation[.preview]?.performClick(nil)
+        checks["enteringPreviewRestartsCapture"] = await wait { streamer != nil && canvas.videoFrame != nil }
+        consoleNavigation[.pinned]?.performClick(nil)
+        checks["switchingToSettingsStopsCapture"] = await wait { streamer == nil && client == nil && timer == nil && previewTask == nil }
+        consoleNavigation[.preview]?.performClick(nil)
+        checks["returningToPreviewRestartsCapture"] = await wait { streamer != nil && canvas.videoFrame != nil }
         let previousStreamer = streamer
         let previousClient = client
         clickPower(true)
@@ -113,7 +308,7 @@ extension WorkspaceController {
             do {
                 let url = URL(fileURLWithPath: fixturePath)
                 let configuration = NSWorkspace.OpenConfiguration()
-                configuration.arguments = [String(CGMainDisplayID()), output.deletingLastPathComponent().appendingPathComponent("preview-fixture.json").path]
+                configuration.arguments = [String(CGMainDisplayID()), output.deletingLastPathComponent().appendingPathComponent("preview-fixture.json").path, "--preview-input"]
                 fixture = try await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
                 _ = await wait { fixture.flatMap { axWindow(pid: $0.processIdentifier) } != nil }
                 launcher.remember(url); launcher.expand()
@@ -130,15 +325,26 @@ extension WorkspaceController {
                     guard let fixture, let win = axApplicationWindow(pid: fixture.processIdentifier, workspaceBounds: workspace.bounds) else { return false }
                     return axValue(win, kAXMinimizedAttribute) as? Bool == true
                 }
-                if let fixture { _ = try await presentWorkspaceApplication(fixture, on: workspace.bounds, bottomInset: WorkspaceLauncher.applicationBottomInset) }
-                checks["appRestoresWithPreviewOff"] = fixture.flatMap { axWorkspaceWindow(pid: $0.processIdentifier, on: workspace.bounds) }.map { axValue($0, kAXMinimizedAttribute) as? Bool == false } ?? false
-            } catch { checks["fixtureOperations"] = false }
+                // AX publishes the minimized flag before the Dock animation
+                // finishes. Restore only after that transition has settled.
+                await pause(650)
+                launcher.expand(); launcher.sendProbeClick(info)
+                checks["appRestoresWithPreviewOff"] = await wait {
+                    guard let fixture, let win = axWorkspaceWindow(pid: fixture.processIdentifier, on: workspace.bounds) else { return false }
+                    return axValue(win, kAXMinimizedAttribute) as? Bool == false &&
+                        WorkspaceWindowTarget.visibleTargets(on: displayID).contains { $0.application.processIdentifier == fixture.processIdentifier }
+                }
+            } catch {
+                checks["fixtureOperations"] = false
+                try? String(describing: error).write(to: output.deletingLastPathComponent().appendingPathComponent("fixture-error.txt"), atomically: true, encoding: .utf8)
+            }
         }
         clickPower(false)
         await pause(20)
         frameRate.selectItem(at: 1)
         NSApp.sendAction(frameRate.action!, to: frameRate.target, from: frameRate)
         checks["frameRateChangeDuringStartupUsesLatestSelection"] = await wait { activePreviewFPS == 30 && canvas.videoFrame != nil }
+        checks.merge(await verifyLargePreview(fixture: fixture, output: output), uniquingKeysWith: { _, new in new })
         snapshot("thirty-fps")
         window.miniaturize(nil)
         checks["minimizePausesPreview"] = await wait { window.isMiniaturized && streamer == nil && timer == nil && previewTask == nil }
@@ -233,11 +439,11 @@ extension WorkspaceController {
             // Same validated commit path used after the native application picker.
             try applyPinnedApplication(url, at: 0)
             checks["consolePinPersists"] = WorkspaceAppPreferences(defaults: .standard).pinnedURLs.first == WorkspaceAppPreferences.canonical(url)
-            checks["consoleUpdatesCountAndRemoveButton"] = pinnedButton.title.contains("1/6") && pinnedRemovers[0].isEnabled
+            checks["consoleUpdatesCountAndRemoveButton"] = pinnedCount.stringValue.contains("1/6") && pinnedRemovers[0].isEnabled
             let extraApps = DesktopApplication.installed().filter { WorkspaceAppPreferences.canonical($0.url) != WorkspaceAppPreferences.canonical(url) }
             guard extraApps.count >= 5 else { throw desktopError("not enough applications for six-slot configuration") }
             for index in 1..<6 { try applyPinnedApplication(extraApps[index-1].url, at: index) }
-            checks["consoleSixthPinPersistsAndCanBeRemoved"] = appPreferences.pinnedURLs.count == 6 && pinnedButton.title.contains("6/6") && pinnedRemovers[5].isEnabled && pinnedChoices[5].isEnabled
+            checks["consoleSixthPinPersistsAndCanBeRemoved"] = appPreferences.pinnedURLs.count == 6 && pinnedCount.stringValue.contains("6/6") && pinnedRemovers[5].isEnabled && pinnedChoices[5].isEnabled
             pinnedPanel.onMove?(0, 5)
             checks["consoleDragCanReachSixthPosition"] = appPreferences.pinnedURLs.last == WorkspaceAppPreferences.canonical(url)
             pinnedPanel.onMove?(5, 0)
@@ -253,7 +459,7 @@ extension WorkspaceController {
             }
             checks["appPinDoesNotEnableVideoOrDemo"] = streamer == nil && timer == nil && demoPID == nil
             pinnedRemovers[0].performClick(nil)
-            checks["consoleUnpinUsesActualButton"] = appPreferences.pinnedURLs.isEmpty && pinnedButton.title.contains("0/6") && !pinnedRemovers[0].isEnabled
+            checks["consoleUnpinUsesActualButton"] = appPreferences.pinnedURLs.isEmpty && pinnedCount.stringValue.contains("0/6") && !pinnedRemovers[0].isEnabled
             checks["unpinDoesNotQuitApp"] = fixture?.isTerminated == false
             checks["workspaceAndOPPOReadinessUnchanged"] = workspace.displayID == displayID && workspace.revision == revision && oppoPreparedRevision == readiness
         } catch { checks["consolePinTestCompleted"] = false; details["error"] = error.localizedDescription }

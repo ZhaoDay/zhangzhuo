@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 final class WorkspaceController: NSObject, NSWindowDelegate {
     let workspace = PortraitWorkspace()
     let launcher = WorkspaceLauncher()
-    private lazy var windowActions = WorkspaceWindowActions(launcher: launcher, displayID: { [weak self] in self?.workspace.displayID ?? 0 })
+    lazy var windowActions = WorkspaceWindowActions(launcher: launcher, displayID: { [weak self] in self?.workspace.displayID ?? 0 })
     let shortcutSettings = WorkspaceShortcutSettings()
     private lazy var shortcutRunner = WorkspaceShortcutRunner(launcher: launcher,
         preferences: shortcutSettings.preferences, displayID: { [weak self] in self?.workspace.displayID ?? 0 },
@@ -27,12 +27,46 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
     let oppoStatus = NSTextField(wrappingLabelWithString: "")
     var oppoButton: NSButton!
     var oppoTask: Task<Void, Never>?
+    var toDeskTask: Task<Void, Never>?
+    var toDeskButton: NSButton?
+    let toDeskStatus = NSTextField(wrappingLabelWithString: "")
     var oppoPreparedRevision: UUID?
     let port: UInt16 = 5902
     let presets: [(String, Int, Int)] = [("9:16", 720, 1280), ("9:17", 720, 1360), ("9:18", 720, 1440), ("9:19.5", 720, 1560), ("4:7", 800, 1400), ("16:9", 1280, 720), ("17:9", 1360, 720)]
     var window: NSWindow!
+    var consolePage = WorkspaceConsolePage.workspace
+    var consolePageViews: [WorkspaceConsolePage: NSView] = [:]
+    var consoleNavigation: [WorkspaceConsolePage: WorkspaceNavigationButton] = [:]
+    let consoleTitle = NSTextField(labelWithString: "")
+    let consoleDetail = NSTextField(labelWithString: "")
+    let consolePages = NSStackView()
+    let pinnedCount = NSTextField(labelWithString: "")
+    var consoleScroll: NSScrollView?
+    var consolePreviewPage: NSView?
+    let consolePreviewMount = NSView()
+    var previewSurface: NSView?
+    var previewSurfaceConstraints: [NSLayoutConstraint] = []
+    var previewDetachedMessage: NSStackView?
+    var previewWindowButton: NSButton?
+    var previewWindow: NSWindow?
+    var previewWindowAspect: CGFloat?
+    var previewWindowClosed = true
     let canvas = PreviewCanvas()
     let ratio = NSPopUpButton()
+    let barPositionControl = NSSegmentedControl()
+    let appearanceControl = NSSegmentedControl()
+    var appearanceDefaults: UserDefaults = .standard
+    let menuSizeControl = NSSegmentedControl()
+    let previewStatus = NSTextField(wrappingLabelWithString: "本机预览未开启")
+    var workspaceEnabled = UserDefaults.standard.object(forKey: "workspaceEnabled") as? Bool ?? true
+    var isPreparingWorkspace = false
+    var isDisablingWorkspace = false
+    var workspaceLifecycleFailure = false
+    var lifecycleDefaults: UserDefaults = .standard
+    var workspaceToggleButton: NSButton?
+    let workspaceLifecycleStatus = NSTextField(wrappingLabelWithString: "")
+    let accessibilityStatus = NSTextField(labelWithString: "")
+    let capturePermissionStatus = NSTextField(labelWithString: "")
     let state = NSTextField(labelWithString: "准备中")
     let metrics = NSTextField(labelWithString: "等待测量")
     let input = NSTextField()
@@ -47,6 +81,7 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
     let returnAllStatus = NSTextField(wrappingLabelWithString: "")
     #if WORKSPACE_TESTING
     var returnTestStarted = false
+    var lifecycleTestStarted = false
     var returnTestApplications: [NSRunningApplication]?
     #endif
     #if WORKSPACE_TESTING
@@ -68,6 +103,7 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
     var previewFailed = false
     #if WORKSPACE_TESTING
     var previewTestStarted = false
+    var previewAspectTestStarted = false
     #endif
     var consoleClosed = false
     let powerSwitch = NSButton(checkboxWithTitle: "节能模式", target: nil, action: nil)
@@ -78,8 +114,14 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
     var usesDemo: Bool { false }
     #endif
     var shouldPreview: Bool {
-        workspace.isOnline && virtualBounds == workspace.bounds && !previewFailed
-            && (usesDemo || (previewEnabled && !consoleClosed && window.isVisible && !window.isMiniaturized))
+        workspaceEnabled && !isDisablingWorkspace && workspace.isOnline && virtualBounds == workspace.bounds && !previewFailed
+            && (usesDemo || (previewEnabled && !NSApp.isHidden && previewIsVisible))
+    }
+    var previewIsVisible: Bool {
+        if let previewWindow, !previewWindowClosed {
+            return previewWindow.isVisible && !previewWindow.isMiniaturized
+        }
+        return consolePage == .preview && !consoleClosed && window?.isVisible == true && window?.isMiniaturized == false
     }
     var client: DesktopClient?
     var timer: Timer?
@@ -166,6 +208,8 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
         launcher.onShortcutButton = { [weak self] id in self?.shortcutRunner.perform(id) }
         shortcutSettings.onChange = { [weak self] in self?.launcher.refreshApplications() }
         _ = windowActions
+        NotificationCenter.default.addObserver(self, selector: #selector(applicationVisibilityChanged), name: NSApplication.didHideNotification, object: NSApp)
+        NotificationCenter.default.addObserver(self, selector: #selector(applicationVisibilityChanged), name: NSApplication.didUnhideNotification, object: NSApp)
     }
 
     func show() {
@@ -177,13 +221,22 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
             return
         }
         buildWindow()
-        restart()
+        if workspaceEnabled { restart() }
+        else { refreshWorkspaceStatus(); updateConnectionRecoveryReadiness(); reconcilePreview() }
         #if WORKSPACE_TESTING
         print("workspace development cache: \(cache.path)")
         #endif
     }
 
     func buildWindow() {
+        #if WORKSPACE_TESTING
+        if usesDemo { buildDevelopmentWindow(); return }
+        #endif
+        buildConsole()
+    }
+
+    #if WORKSPACE_TESTING
+    func buildDevelopmentWindow() {
         let screen = NSScreen.screens.first(where: {
             ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == CGMainDisplayID()
         }) ?? NSScreen.screens.first!
@@ -263,7 +316,7 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
         }
         ratio.target = self; ratio.action = #selector(changeRatio)
         let ratioRow = row([ratio])
-        let ratioHelp = NSTextField(wrappingLabelWithString: "竖屏选 9:17，横屏选 17:9。更换比例后，在 OPPO 互联重新选择工作区。")
+        let ratioHelp = NSTextField(wrappingLabelWithString: "竖屏选 9:17，横屏选 17:9。更换比例后，在远控应用中重新选择工作区。")
         ratioHelp.font = .systemFont(ofSize: 14); ratioHelp.textColor = .secondaryLabelColor
         ratioHelp.identifier = NSUserInterfaceItemIdentifier("zhangzhuo-ratio-help")
         oppoButton = button("重启 OPPO 连接", action: #selector(restartOPPO))
@@ -439,6 +492,8 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    #endif
+
     func button(_ title: String, action: Selector) -> NSButton {
         let button = NSButton(title: title, target: self, action: action)
         button.bezelStyle = .rounded
@@ -455,21 +510,28 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
         keyboardButton.title = keyboardPanel.isHidden ? "显示文字输入" : "隐藏文字输入"
     }
     @objc func toggleAdvanced() {
+        if !usesDemo { selectConsolePage(.tools); return }
         advancedPanel.isHidden.toggle()
         advancedButton.title = advancedPanel.isHidden ? "本机工具 ▸" : "本机工具 ▾"
     }
     @objc func togglePinnedSettings() {
+        if !usesDemo { selectConsolePage(.pinned); return }
         pinnedPanel.isHidden.toggle()
         reloadPinnedSettings()
     }
     func reloadPinnedSettings() {
         let urls = appPreferences.pinnedURLs
         pinnedPanel.itemCount = urls.count
-        pinnedButton.title = "固定应用（\(urls.count)/\(WorkspaceAppPreferences.maximumPinned)） " + (pinnedPanel.isHidden ? "▸" : "▾")
+        pinnedCount.stringValue = "已固定 \(urls.count)/\(WorkspaceAppPreferences.maximumPinned) 个应用"
+        if usesDemo { pinnedButton.title = "固定应用（\(urls.count)/\(WorkspaceAppPreferences.maximumPinned)） " + (pinnedPanel.isHidden ? "▸" : "▾") }
         for (index, button) in pinnedChoices.enumerated() {
             let url = urls.indices.contains(index) ? urls[index] : nil
             let name = url.map { FileManager.default.displayName(atPath: $0.path).replacingOccurrences(of: ".app", with: "") }
             button.title = name ?? "选择应用…"
+            if !usesDemo {
+                button.image = url.map { NSWorkspace.shared.icon(forFile: $0.path) }
+                button.image?.size = NSSize(width: 24, height: 24)
+            }
             button.toolTip = url?.path ?? "选择固定应用"
             button.isEnabled = index <= urls.count
             pinnedRemovers[index].isEnabled = url != nil
@@ -506,7 +568,7 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
     @objc func changeRatio() {
         guard presets.indices.contains(ratio.indexOfSelectedItem) else { return }
         UserDefaults.standard.set(presets[ratio.indexOfSelectedItem].0, forKey: "workspacePreset")
-        restart()
+        if workspaceEnabled { restart() }
     }
     @objc func reconnect() {
         previewFailed = false
@@ -531,63 +593,11 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
         windowActions.switchToPreviousApplication()
     }
 
-    @objc func sendAllWorkspaceWindowsHome() {
-        guard returnAllTask == nil else { return }
-        guard workspace.isOnline, virtualBounds == workspace.bounds else {
-            returnAllStatus.stringValue = "请等工作区准备完成"
-            returnAllStatus.isHidden = false
-            return
-        }
-        launchTask?.cancel(); launchTask = nil
-        windowActions.cancelPendingActions()
-        let current = generation
-        let id = workspace.displayID
-        let revision = workspace.revision
-        returnAllStatus.stringValue = "正在查找工作区窗口…"
-        returnAllStatus.toolTip = nil
-        returnAllStatus.isHidden = false
-        returnAllButton?.isEnabled = false
-        returnAllButton?.title = "正在送回…"
-        returnAllTask = Task { @MainActor in
-            defer {
-                if generation == current {
-                    returnAllTask = nil
-                    returnAllButton?.title = "全部送回主屏"
-                    returnAllButton?.isEnabled = workspace.isOnline && workspace.bounds == virtualBounds
-                }
-            }
-            do {
-                #if WORKSPACE_TESTING
-                let applications = returnTestApplications
-                #else
-                let applications: [NSRunningApplication]? = nil
-                #endif
-                let report = try await WorkspaceWindowReturn.sendAll(on: id, applications: applications, isCurrent: {
-                    self.generation == current && self.workspace.displayID == id && self.workspace.revision == revision
-                }, progress: { completed, total in
-                    self.returnAllStatus.stringValue = "正在送回窗口 \(completed)/\(total)…"
-                })
-                guard generation == current, !Task.isCancelled else { return }
-                if let app = controlledApp, axWorkspaceWindow(pid: app.processIdentifier, on: virtualBounds) == nil {
-                    controlledApp = nil
-                }
-                controlDesktop()
-                returnAllStatus.stringValue = report.message
-                returnAllStatus.toolTip = report.details
-                launcher.setStatus(report.message.replacingOccurrences(of: "\n", with: " · "))
-                launcher.collapse()
-            } catch {
-                guard generation == current, !Task.isCancelled else { return }
-                returnAllStatus.stringValue = error.localizedDescription
-            }
-        }
-    }
-
     @objc func restartOPPO() {
-        guard workspace.isOnline, workspace.bounds == virtualBounds, oppoTask == nil else { return }
+        guard workspace.isOnline, workspace.bounds == virtualBounds, oppoTask == nil, toDeskTask == nil else { return }
         let id = workspace.displayID
         let revision = workspace.revision
-        oppoButton.isEnabled = false
+        oppoButton.isEnabled = false; toDeskButton?.isEnabled = false
         ratio.isEnabled = false
         oppoStatus.stringValue = "正在重启 OPPO 连接…"
         oppoStatus.isHidden = false
@@ -595,7 +605,7 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
             defer {
                 oppoTask = nil
                 ratio.isEnabled = true
-                updateOPPOReadiness()
+                updateConnectionRecoveryReadiness()
             }
             do {
                 try await OPPOConnection.restart()
@@ -613,13 +623,34 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
         }
     }
 
+    @objc func restartToDesk() {
+        guard workspace.isOnline, workspace.bounds == virtualBounds, oppoTask == nil, toDeskTask == nil else { return }
+        oppoButton.isEnabled = false; toDeskButton?.isEnabled = false; ratio.isEnabled = false
+        toDeskStatus.stringValue = "请在 Mac 上完成管理员授权…"; toDeskStatus.isHidden = false
+        toDeskTask = Task { @MainActor in
+            defer {
+                toDeskTask = nil; ratio.isEnabled = true; updateConnectionRecoveryReadiness()
+            }
+            do {
+                try await ToDeskConnection.restart()
+                try Task.checkCancellation()
+                toDeskStatus.stringValue = "后台已重启，请在 ToDesk 重新连接并选择工作区。"
+            } catch is CancellationError {
+                toDeskStatus.stringValue = "已取消重启。"
+            } catch {
+                toDeskStatus.stringValue = "重启未完成：\(error.localizedDescription)"
+            }
+        }
+    }
+
     func recoverAfterWake() {
+        guard workspaceEnabled else { refreshWorkspaceStatus(); return }
         // If macOS dropped the display, recreate it without restarting OPPO.
         restart()
     }
 
     var workspaceSummary: String {
-        workspace.isOnline ? "● \(AppBranding.name) 工作区 · \(Int(workspace.bounds.width))×\(Int(workspace.bounds.height))" : "○ 工作区未就绪"
+        !workspaceEnabled ? "○ 工作区已停用" : workspace.isOnline ? "● \(AppBranding.name) 工作区 · \(Int(workspace.bounds.width))×\(Int(workspace.bounds.height))" : "○ 工作区未就绪"
     }
 
     @objc func chooseOtherApplication() {
@@ -637,7 +668,8 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
         setDemoVisible(false)
         appLabel.stringValue = controlledApp.map { "当前：\($0.localizedName ?? "App")" } ?? "当前：虚拟桌面"
         router.configure(demo: false, pid: controlledApp?.processIdentifier, windowID: nil, bounds: virtualBounds)
-        state.stringValue = "桌面控制 · 可点击系统菜单；捏合或 +/− 放大"
+        if usesDemo { state.stringValue = "桌面控制 · 可点击系统菜单；捏合或 +/− 放大" }
+        else { refreshWorkspaceStatus() }
     }
     @objc func showDemo() {
         #if WORKSPACE_TESTING
@@ -707,7 +739,7 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
                 let placedWindow: AXUIElement
                 if document == nil {
                     placedWindow = try await presentWorkspaceApplication(app, on: virtualBounds,
-                        bottomInset: WorkspaceLauncher.applicationBottomInset, preferredWindow: existingWindow)
+                        bottomInset: launcher.requiredApplicationBottomInset, preferredWindow: existingWindow)
                 } else {
                     placedWindow = try await placeApplication(app, on: virtualBounds, preferredWindow: existingWindow)
                 }
@@ -715,7 +747,7 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
                 windowActions.remember(WorkspaceWindowTarget(application: app, window: placedWindow, displayID: workspace.displayID))
                 if document == nil {
                     launcher.remember(url)
-                    launcher.setStatus(workspacePlacementMessage(placedWindow, in: virtualBounds, bottomInset: WorkspaceLauncher.applicationBottomInset))
+                    launcher.setStatus(workspacePlacementMessage(placedWindow, in: virtualBounds, bottomInset: launcher.requiredApplicationBottomInset))
                 }
                 controlDesktop()
                 try await streamer?.refreshDisplayCapture()
@@ -751,11 +783,11 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
         launchTask = Task { @MainActor in
             do {
                 try target.validate()
-                let placed = try await placeApplication(app, on: virtualBounds, bottomInset: WorkspaceLauncher.applicationBottomInset, preferredWindow: target.window)
+                let placed = try await placeApplication(app, on: virtualBounds, bottomInset: launcher.requiredApplicationBottomInset, preferredWindow: target.window)
                 guard generation == current else { return }
                 controlledApp = app
                 controlDesktop()
-                launcher.setStatus(workspacePlacementMessage(placed, in: virtualBounds, bottomInset: WorkspaceLauncher.applicationBottomInset))
+                launcher.setStatus(workspacePlacementMessage(placed, in: virtualBounds, bottomInset: launcher.requiredApplicationBottomInset))
                 launcher.collapse()
             } catch {
                 guard generation == current else { return }
@@ -818,13 +850,13 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
         let current = generation
         launchTask = Task { @MainActor in
             do {
-                let placed = try await presentWorkspaceApplication(app, on: virtualBounds, bottomInset: WorkspaceLauncher.applicationBottomInset, preferredWindow: selected)
+                let placed = try await presentWorkspaceApplication(app, on: virtualBounds, bottomInset: launcher.requiredApplicationBottomInset, preferredWindow: selected)
                 try Task.checkCancellation()
                 guard generation == current else { return }
                 controlledApp = app
                 controlDesktop()
                 if let url = app.bundleURL { launcher.remember(url) }
-                launcher.setStatus(workspacePlacementMessage(placed, in: virtualBounds, bottomInset: WorkspaceLauncher.applicationBottomInset))
+                launcher.setStatus(workspacePlacementMessage(placed, in: virtualBounds, bottomInset: launcher.requiredApplicationBottomInset))
                 launcher.collapse()
             } catch {
                 guard generation == current else { return }
@@ -854,11 +886,13 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
 
     func restart() {
         stopSession()
+        isPreparingWorkspace = true
         oppoButton.isEnabled = false
         if oppoTask == nil { oppoStatus.isHidden = true }
         generation = UUID()
         let current = generation
         state.stringValue = "正在准备 \(presets[ratio.indexOfSelectedItem].0) 工作区…"
+        updateConnectionRecoveryReadiness()
         let landscape = presets[ratio.indexOfSelectedItem].1 > presets[ratio.indexOfSelectedItem].2
         if selfTest || workspaceTest || CommandLine.arguments.contains("--app-test"),
            let screen = NSScreen.screens.first {
@@ -884,11 +918,15 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
                 try await workspace.prepare(width: preset.1, height: preset.2)
                 guard self.generation == generation else { return }
                 virtualBounds = workspace.bounds
+                if !previewWindowClosed { adaptPreviewWindowToWorkspace() }
+                isPreparingWorkspace = false
+                refreshWorkspaceStatus()
                 if !selfTest, !workspaceTest, !CommandLine.arguments.contains("--app-test") {
                     launcher.show(on: workspace.displayID)
                 }
-                updateOPPOReadiness()
+                updateConnectionRecoveryReadiness()
                 startTask = nil
+                isPreparingWorkspace = false
                 previewFailed = false
                 if usesDemo {
                     #if WORKSPACE_TESTING
@@ -900,6 +938,14 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
                 }
                 reconcilePreview()
         #if WORKSPACE_TESTING
+                if !previewAspectTestStarted, let output = desktopArgument("--preview-aspect-test-output") {
+                    previewAspectTestStarted = true
+                    Task { @MainActor in await runPreviewAspectTest(output: URL(fileURLWithPath: output)) }
+                }
+                if !lifecycleTestStarted, let output = desktopArgument("--lifecycle-test-output") {
+                    lifecycleTestStarted = true
+                    Task { @MainActor in await runWorkspaceLifecycleTest(output: URL(fileURLWithPath: output)) }
+                }
                 if !returnTestStarted, let output = desktopArgument("--return-test-output") {
                     returnTestStarted = true
                     Task { @MainActor in await runReturnAllConsoleTest(output: URL(fileURLWithPath: output)) }
@@ -917,8 +963,9 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
                 guard self.generation == generation else { return }
                 startTask = nil
                 print("desktop start failed: \(error.localizedDescription)")
+                isPreparingWorkspace = false
                 state.stringValue = "准备失败：\(error.localizedDescription)"
-                updateOPPOReadiness()
+                updateConnectionRecoveryReadiness()
             }
         }
     }
@@ -971,26 +1018,30 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
         guard shouldPreview else {
             if streamer != nil || previewTask != nil || timer != nil { pausePreview() }
             if !workspace.isOnline {
-                canvas.placeholder = "正在准备虚拟小屏…"
+                canvas.placeholder = workspaceEnabled ? "正在准备工作区…" : "工作区已停用"
+                previewStatus.stringValue = workspaceEnabled ? "等待工作区就绪" : "工作区停用，本机预览已停止"
+            } else if isDisablingWorkspace {
+                canvas.placeholder = "正在停用工作区…"
+                previewStatus.stringValue = "本机预览已暂停"
             } else if previewFailed {
                 canvas.placeholder = "本机预览未启动，手机照常使用"
             } else {
                 canvas.placeholder = previewEnabled ? "控制台预览已暂停" : "节能模式已开启，手机照常使用"
-                state.stringValue = previewEnabled ? "预览已暂停 · 工作区保留" : "节能模式 · 手机与应用栏照常使用"
+                previewStatus.stringValue = previewEnabled ? "本机预览已暂停，工作区继续运行" : "节能模式：仅暂停本机预览"
             }
             return
         }
         guard streamer == nil, previewTask == nil else { return }
         guard CGPreflightScreenCaptureAccess() else {
             previewFailed = true
-            state.stringValue = "本机预览需要屏幕录制权限；手机照常使用。"
+            previewStatus.stringValue = "本机预览需要屏幕录制权限；手机照常使用。"
             canvas.placeholder = "本机预览未启动，手机照常使用"
             return
         }
         let revision = previewRevision
         let displayID = workspace.displayID
         let fps = usesDemo ? 30 : previewFPS
-        state.stringValue = "正在启动本机预览…"
+        previewStatus.stringValue = "正在启动本机预览…"
         canvas.placeholder = "正在启动本机预览…"
         previewTask = Task { @MainActor [self] in
             let newServer = TCPServer(port: port, bindAddress: "127.0.0.1")
@@ -1013,7 +1064,7 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
                         guard let self, self.streamer === newStreamer else { return }
                         self.previewFailed = true
                         self.pausePreview()
-                        self.state.stringValue = "预览中断：\(message)；点重连预览恢复。"
+                        self.previewStatus.stringValue = "预览中断：\(message)；点重连预览恢复。"
                     }
                 }
                 startPolling()
@@ -1023,7 +1074,7 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
                 await newStreamer.stopCapture()
                 if previewRevision == revision, !(error is CancellationError) {
                     previewFailed = true
-                    state.stringValue = "预览未启动：\(error.localizedDescription)；手机照常使用。"
+                    previewStatus.stringValue = "预览未启动：\(error.localizedDescription)；手机照常使用。"
                     canvas.placeholder = "本机预览未启动，手机照常使用"
                 }
             }
@@ -1035,14 +1086,17 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
     }
 
     /// Enables manual recovery when the workspace is ready; this does not
-    /// measure OPPO connection status or require a restart for normal use.
-    func updateOPPOReadiness() {
+    /// measure remote connection status or require a restart for normal use.
+    func updateConnectionRecoveryReadiness() {
         returnAllButton?.isEnabled = workspace.isOnline && workspace.bounds == virtualBounds && returnAllTask == nil
-        oppoButton.isEnabled = workspace.isOnline && workspace.bounds == virtualBounds && oppoTask == nil
+        oppoButton.isEnabled = workspace.isOnline && workspace.bounds == virtualBounds && oppoTask == nil && toDeskTask == nil && returnAllTask == nil
+        toDeskButton?.isEnabled = workspace.isOnline && workspace.bounds == virtualBounds
+            && oppoTask == nil && toDeskTask == nil && returnAllTask == nil && FileManager.default.fileExists(atPath: ToDeskConnection.application.path)
         if let revision = oppoPreparedRevision, revision != workspace.revision {
             oppoPreparedRevision = nil
             if oppoTask == nil { oppoStatus.isHidden = true }
         }
+        updateWorkspaceControls()
     }
 
     func connectClient() {
@@ -1051,7 +1105,7 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
         let client = DesktopClient()
         client.onStatus = { [weak self, weak client] message in
             guard let self, self.client === client else { return }
-            self.state.stringValue = message
+            self.previewStatus.stringValue = message
         }
         self.client = client
         canvas.client = client
@@ -1063,8 +1117,9 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
         rendered = 0; measuredSamples = 0; sums = [Double](repeating: 0, count: 5)
         lastDecoded = 0; lastStats = Date().timeIntervalSince1970
         client.start(port: port)
-        if window.isVisible {
-            window.makeKeyAndOrderFront(nil)
+        let previewHost = previewWindowClosed ? window : previewWindow
+        if previewHost?.isVisible == true {
+            previewHost?.makeKeyAndOrderFront(nil)
             if !desktopMode { NSApp.activate(ignoringOtherApps: true) }
         }
     }
@@ -1079,7 +1134,7 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
                 Task { @MainActor in
                     guard generation == current else { return }
                     do { try await streamer?.refreshDisplayCapture(requiredWindowID: CGWindowID(info.windowID)) }
-                    catch { state.stringValue = "刷新显示捕获失败：\(error.localizedDescription)" }
+                    catch { previewStatus.stringValue = "刷新显示捕获失败：\(error.localizedDescription)" }
                     guard generation == current else { return }
                     connectClient()
                     if desktopMode {
@@ -1129,6 +1184,8 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
     }
 
     func stopSession() {
+        isPreparingWorkspace = false
+        isDisablingWorkspace = false
         shortcutRunner.cancel()
         launcher.hide()
         generation = UUID()
@@ -1150,17 +1207,29 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
         #endif
     }
     func stop() {
+        consoleClosed = true
+        previewWindow?.close()
         shortcutSettings.cancelEditing()
         windowActions.stop()
         launcher.stop()
         timer?.invalidate(); timer = nil
         oppoTask?.cancel(); oppoTask = nil
+        toDeskTask?.cancel(); toDeskTask = nil
         stopSession()
         workspace.stop()
     }
     func windowDidMiniaturize(_ notification: Notification) { reconcilePreview() }
     func windowDidDeminiaturize(_ notification: Notification) { reconcilePreview() }
+    @objc func applicationVisibilityChanged(_ notification: Notification) { reconcilePreview() }
     func windowWillClose(_ notification: Notification) {
+        if let closing = notification.object as? NSWindow, closing === previewWindow {
+            previewWindowClosed = true
+            attachPreviewSurface(to: consolePreviewMount)
+            previewDetachedMessage?.isHidden = true
+            previewWindowButton?.title = "独立窗口"
+            reconcilePreview()
+            return
+        }
         consoleClosed = true
         reconcilePreview()
         print("workspace window closed; keeping display id=\(workspace.displayID)")

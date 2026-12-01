@@ -8,6 +8,7 @@ struct WorkspaceApp {
     static var retainedDemo: WorkspaceDemoDelegate?
     static var retainedLauncherProbe: WorkspaceLauncherProbe?
     static var retainedShortcutProbe: WorkspaceShortcutProbe?
+    static var retainedRecoveryProbe: WorkspaceConnectionRecoveryProbe?
     #endif
 
     @MainActor
@@ -18,6 +19,7 @@ struct WorkspaceApp {
         freopen(logs.appendingPathComponent("Loupe.log").path, "a", stderr)
         setvbuf(stdout, nil, _IONBF, 0)
         let app = NSApplication.shared
+        WorkspaceAppearance.saved().apply()
         if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns") {
             app.applicationIconImage = NSImage(contentsOf: url)
         }
@@ -25,6 +27,11 @@ struct WorkspaceApp {
         if CommandLine.arguments.contains("--desktop-demo") {
             let delegate = WorkspaceDemoDelegate()
             retainedDemo = delegate; app.delegate = delegate
+            app.setActivationPolicy(.accessory); app.run(); return
+        }
+        if CommandLine.arguments.contains("--recovery-probe") {
+            let delegate = WorkspaceConnectionRecoveryProbe()
+            retainedRecoveryProbe = delegate; app.delegate = delegate
             app.setActivationPolicy(.accessory); app.run(); return
         }
         if CommandLine.arguments.contains("--launcher-probe") {
@@ -90,7 +97,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             submenu.addItem(withTitle: "退出 " + AppBranding.name, action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
             item.submenu = submenu; main.addItem(item); NSApp.mainMenu = main
         }
-        if controller == nil { controller = WorkspaceController() }
+        if controller == nil {
+            controller = WorkspaceController()
+            #if WORKSPACE_TESTING
+            if desktopArgument("--lifecycle-test-output") != nil { controller?.workspaceEnabled = true }
+            #endif
+        }
         controller?.show()
     }
 }

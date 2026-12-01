@@ -1,15 +1,18 @@
 import AppKit
 
 private final class ShortcutConfigurationButton: NSButton {
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance(); needsDisplay = true
+    }
     var detail = ""
     override var alignmentRectInsets: NSEdgeInsets { NSEdgeInsetsZero }
     override func draw(_ dirtyRect: NSRect) {
-        NSColor(calibratedWhite: isHighlighted ? 0.27 : 0.19, alpha: 1).setFill()
+        (isHighlighted ? WorkspaceTheme.pressed : WorkspaceTheme.button).setFill()
         NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 8, yRadius: 8).fill()
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = .center; paragraph.lineBreakMode = .byTruncatingTail
         let width = max(0, bounds.width - 16)
-        NSAttributedString(string: title, attributes: [.font: NSFont.systemFont(ofSize: 14, weight: .medium),
+        NSAttributedString(string: title, attributes: [.font: NSFont.systemFont(ofSize: 15, weight: .medium),
             .foregroundColor: NSColor.labelColor, .paragraphStyle: paragraph])
             .draw(in: NSRect(x: 8, y: bounds.midY + (isFlipped ? -19 : 2), width: width, height: 19))
         NSAttributedString(string: detail, attributes: [.font: NSFont.systemFont(ofSize: 14),
@@ -47,6 +50,8 @@ final class WorkspaceShortcutSettings: NSStackView {
         reload()
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func showAsPage() { toggle.isHidden = true; list.isHidden = false; reload() }
 
     @objc private func toggleExpanded() { list.isHidden.toggle(); reload() }
     func cancelEditing() { editor?.cancel(nil) }
@@ -160,7 +165,6 @@ final class WorkspaceShortcutEditor: NSObject {
         super.init()
         window.title = item == nil ? "添加快捷按钮" : "编辑快捷按钮"
         window.isReleasedWhenClosed = false
-        window.appearance = NSAppearance(named: .darkAqua)
         name.stringValue = item?.name ?? ""
         name.placeholderString = "按钮名称（最多16个字）"
         name.font = .systemFont(ofSize: 15)

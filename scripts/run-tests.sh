@@ -3,10 +3,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MODE="${1:-}"
 case "$MODE" in
-    launcher|shortcuts) [[ $# == 2 ]] || { echo "Usage: $0 {launcher|shortcuts} DISPLAY_ID" >&2; exit 2; } ;;
-    preview|pinned|return) [[ $# == 1 ]] || exit 2
+    launcher|shortcuts|interface) [[ $# == 2 ]] || { echo "Usage: $0 {launcher|shortcuts|interface} DISPLAY_ID" >&2; exit 2; } ;;
+    recovery) [[ $# == 1 ]] || exit 2 ;;
+    preview|preview-aspect|pinned|return|lifecycle) [[ $# == 1 ]] || exit 2
         if pgrep -x Loupe >/dev/null; then echo 'Quit the workspace app before controller tests.' >&2; exit 1; fi ;;
-    *) echo "Usage: $0 {launcher DISPLAY_ID|shortcuts DISPLAY_ID|preview|pinned|return}" >&2; exit 2 ;;
+    *) echo "Usage: $0 {launcher DISPLAY_ID|shortcuts DISPLAY_ID|interface DISPLAY_ID|recovery|preview|pinned|return|lifecycle}" >&2; exit 2 ;;
 esac
 APP="$ROOT/build/development/掌桌 Dev.app"
 FIXTURE="$ROOT/build/development/Workspace Fixture.app"
@@ -21,10 +22,14 @@ from pathlib import Path
 mode, app, fixture, output, display = sys.argv[1:]
 out = Path(output)
 command = [str(Path(app)/'Contents/MacOS/Loupe')]
-if mode in ('launcher', 'shortcuts'):
+if mode == 'recovery':
+    result = out/'probe-result.json'
+    command += ['--recovery-probe', '--probe-output', output]
+elif mode in ('launcher', 'shortcuts', 'interface'):
     result = out/'probe-result.json'
     command += ['--shortcut-probe' if mode == 'shortcuts' else '--launcher-probe', display, '--probe-output', output,
                 '--window-fixture', str(Path(fixture)/'Contents/MacOS/WorkspaceFixture')]
+    if mode == 'interface': command += ['--interface-only']
 else:
     result = out/'result.json'
     command += [f'--{mode}-test-output', str(result), '--preview-fixture-app', fixture]

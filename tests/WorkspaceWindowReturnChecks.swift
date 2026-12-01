@@ -125,7 +125,10 @@ extension WorkspaceController {
                 && returnAllStatus.toolTip?.contains("App 未接受窗口位置") == true
             checks["buttonEnabledAfterPartialFailure"] = returnAllButton.isEnabled && returnAllButton.title == "全部送回主屏"
             checks["returnKeepsFocus"] = NSWorkspace.shared.frontmostApplication?.processIdentifier == frontmostBefore
-            checks["returnKeepsMouse"] = CGEvent(source: nil)?.location == cursorBefore
+            let cursorAfter = CGEvent(source: nil)?.location
+            checks["returnKeepsMouse"] = cursorAfter == cursorBefore
+            details["cursorBefore"] = cursorBefore.map { NSStringFromPoint($0) } ?? "unavailable"
+            details["cursorAfter"] = cursorAfter.map { NSStringFromPoint($0) } ?? "unavailable"
             checks["workspaceAndReadinessUnchanged"] = workspace.displayID == id && workspace.revision == revision
                 && oppoPreparedRevision == readiness && oppoTask == nil
             checks["returnAddsNoPreviewOrPolling"] = streamer == nil && client == nil && server == nil && timer == nil

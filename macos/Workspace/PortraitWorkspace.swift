@@ -7,7 +7,7 @@ final class PortraitWorkspace {
     private(set) var displayID: CGDirectDisplayID = 0
     private(set) var revision = UUID()
     var bounds: CGRect { displayID == 0 ? .zero : CGDisplayBounds(displayID) }
-    var isOnline: Bool { displayID != 0 && CGDisplayIsActive(displayID) != 0 }
+    var isOnline: Bool { displayID != 0 && CGDisplayIsActive(displayID) == 1 }
 
     func prepare(width: Int, height: Int) async throws {
         try Task.checkCancellation()

@@ -50,11 +50,15 @@ private struct WorkspaceWindowReturnScan: @unchecked Sendable {
     let bounds: CGRect
 
     func run() throws -> WorkspaceWindowReturnScanResult {
-        let visible = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID)
+        // AX supplies real covered and minimized windows below. WindowServer
+        // only checks for visible windows AX could not expose; its full list
+        // also contains hidden internal windows that must not block shutdown.
+        let visible = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]] ?? []
         var workspaceFrames: [pid_t: [CGRect]] = [:]
         for info in visible {
             guard info[kCGWindowLayer as String] as? Int == 0,
+                  (info[kCGWindowAlpha as String] as? Double ?? 1) > 0,
                   let data = info[kCGWindowBounds as String] as? [String: Any],
                   let frame = CGRect(dictionaryRepresentation: data as CFDictionary),
                   isWorkspaceWindowFrame(frame, in: bounds),
@@ -108,7 +112,7 @@ enum WorkspaceWindowReturn {
     static func inventory(on displayID: CGDirectDisplayID,
                           applications: [NSRunningApplication]? = nil) async throws -> WorkspaceWindowReturnInventory {
         guard AXIsProcessTrusted() else { throw desktopError("请为掌桌开启辅助功能权限。") }
-        guard displayID != 0, displayID != CGMainDisplayID(), CGDisplayIsActive(displayID) != 0 else {
+        guard displayID != 0, displayID != CGMainDisplayID(), CGDisplayIsActive(displayID) == 1 else {
             throw desktopError("工作区尚未就绪")
         }
         let request = WorkspaceWindowReturnScan(applications: applications ?? NSWorkspace.shared.runningApplications,
@@ -132,7 +136,7 @@ enum WorkspaceWindowReturn {
         func validateContext() throws {
             try Task.checkCancellation()
             guard isCurrent(), displayID != 0, displayID != mainID,
-                  CGMainDisplayID() == mainID, CGDisplayIsActive(displayID) != 0,
+                  CGMainDisplayID() == mainID, CGDisplayIsActive(displayID) == 1,
                   CGDisplayBounds(displayID) == bounds else { throw desktopError("工作区或主屏已变化，请重试") }
         }
         try validateContext()

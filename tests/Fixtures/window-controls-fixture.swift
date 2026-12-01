@@ -10,6 +10,8 @@ final class FixtureDesktopArea: NSScrollView {
     }
 }
 
+final class FixtureUnexposedWindow: NSWindow {}
+
 final class FixtureApplication: NSApplication {
     private lazy var desktopArea: FixtureDesktopArea = {
         let area = FixtureDesktopArea()
@@ -17,7 +19,7 @@ final class FixtureApplication: NSApplication {
         return area
     }()
     override func accessibilityWindows() -> [Any]? {
-        let windows = super.accessibilityWindows() ?? []
+        let windows = (super.accessibilityWindows() ?? []).filter { !($0 is FixtureUnexposedWindow) }
         guard Bundle.main.object(forInfoDictionaryKey: "WorkspaceFixtureNonWindowDisplayID") != nil else { return windows }
         return [desktopArea] + windows
     }
@@ -55,6 +57,7 @@ final class Fixture: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var window: NSWindow!
     var mainSibling: NSWindow?
     var workspaceSiblings: [NSWindow] = []
+    var unexposedWindow: NSWindow?
     var timer: Timer?
     let output = URL(fileURLWithPath: CommandLine.arguments.count > 2 ? CommandLine.arguments[2]
         : Bundle.main.object(forInfoDictionaryKey: "WorkspaceFixtureStatePath") as? String ?? NSTemporaryDirectory()+"workspace-fixture.json")
@@ -65,6 +68,8 @@ final class Fixture: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var zoomReset = 0
     var keyEvents: [[String: Any]] = []
     var keyMonitor: Any?
+    var previewInput: NSTextField?
+    var previewClicks = 0
     func applicationDidFinishLaunching(_ notification: Notification) {
         if CommandLine.arguments.contains("--shortcut-keys") {
             keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
@@ -102,6 +107,14 @@ final class Fixture: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         window.setFrame(NSRect(x: screen.frame.minX + 30, y: screen.frame.maxY - 400, width: 400, height: 320), display: true)
         window.contentView?.addSubview(NSTextField(labelWithString: "只用于测试的空窗口"))
+        if CommandLine.arguments.contains("--preview-input") {
+            let input = NSTextField(frame: NSRect(x: 24, y: 220, width: 300, height: 30))
+            input.setAccessibilityLabel("Preview input")
+            window.contentView?.addSubview(input); previewInput = input
+            let button = NSButton(title: "Preview click", target: self, action: #selector(recordPreviewClick))
+            button.frame = NSRect(x: 24, y: 165, width: 160, height: 36)
+            window.contentView?.addSubview(button)
+        }
         if CommandLine.arguments.contains("--return-all-windows") {
             for (index, title) in ["Loupe 批量遮挡窗口", "Loupe 批量最小化窗口", "Loupe 批量拒绝移动窗口"].enumerated() {
                 let sibling = FixtureWindow(contentRect: NSRect(x: screen.frame.minX + 30,
@@ -112,10 +125,20 @@ final class Fixture: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 sibling.orderFront(nil)
                 sibling.setFrame(NSRect(x: screen.frame.minX + 30,
                     y: screen.frame.maxY - 400, width: 400, height: 320), display: true)
-                sibling.refusesAccessibilityPosition = index == 2
+                sibling.refusesAccessibilityPosition = index == 2 && !CommandLine.arguments.contains("--allow-all-window-moves")
                 workspaceSiblings.append(sibling)
             }
             workspaceSiblings[1].miniaturize(nil)
+        }
+        if CommandLine.arguments.contains("--hidden-unexposed-window") || CommandLine.arguments.contains("--visible-unexposed-window") {
+            let internalWindow = FixtureUnexposedWindow(contentRect: NSRect(x: screen.frame.minX + 40,
+                y: screen.frame.maxY - 500, width: 420, height: 320),
+                styleMask: [.borderless], backing: .buffered, defer: false)
+            internalWindow.title = "Loupe 不公开辅助功能的内部窗口"
+            internalWindow.isReleasedWhenClosed = false
+            internalWindow.orderFront(nil)
+            if CommandLine.arguments.contains("--hidden-unexposed-window") { internalWindow.orderOut(nil) }
+            unexposedWindow = internalWindow
         }
         if CommandLine.arguments.contains("--main-window"), let main = NSScreen.screens.first(where: {
             ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == CGMainDisplayID()
@@ -153,6 +176,7 @@ final class Fixture: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func increase() { zoomIn += 1; write() }
     @objc func decrease() { zoomOut += 1; write() }
     @objc func resetZoom() { zoomReset += 1; write() }
+    @objc func recordPreviewClick() { previewClicks += 1; write() }
     func windowShouldClose(_ sender: NSWindow) -> Bool { closeRequested = true; return true }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -171,7 +195,10 @@ final class Fixture: NSObject, NSApplicationDelegate, NSWindowDelegate {
             "visible": window?.isVisible ?? false, "closeRequested": closeRequested, "terminateRequested": terminate,
             "reopenRequests": reopenRequests,
             "keyEvents": keyEvents,
+            "previewText": previewInput?.stringValue ?? "", "previewClicks": previewClicks,
             "windowID": window?.windowNumber ?? 0,
+            "unexposedWindowID": unexposedWindow?.windowNumber ?? 0,
+            "unexposedWindowVisible": unexposedWindow?.isVisible ?? false,
             "frame": window.map { NSStringFromRect($0.frame) } ?? "",
             "mainSiblingFrame": mainSibling.map { NSStringFromRect($0.frame) } ?? "",
             "mainSiblingVisible": mainSibling?.isVisible ?? false,

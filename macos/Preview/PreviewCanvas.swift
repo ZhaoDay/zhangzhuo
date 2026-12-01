@@ -5,6 +5,9 @@ import UniformTypeIdentifiers
 
 final class PreviewCanvas: NSView {
     override var isFlipped: Bool { true }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance(); needsDisplay = true
+    }
     override var acceptsFirstResponder: Bool { true }
     var client: DesktopClient?
     var videoFrame: DesktopFrame?
@@ -18,7 +21,16 @@ final class PreviewCanvas: NSView {
     private var pinchAnchor: NSPoint?
     private let context = CIContext(options: [.cacheIntermediates: false])
     private var image: CGImage?
-    private var pictureRect = NSRect.zero
+    var displayedImageRect: NSRect {
+        guard let frame = videoFrame else { return .zero }
+        let width = CGFloat(CVPixelBufferGetWidth(frame.pixels)), height = CGFloat(CVPixelBufferGetHeight(frame.pixels))
+        let scale = min(bounds.width / width, bounds.height / height) * zoomScale
+        return NSRect(x: (bounds.width - width * scale) / 2 + pan.x,
+            y: (bounds.height - height * scale) / 2 + pan.y, width: width * scale, height: height * scale)
+    }
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize); clampPan(); needsDisplay = true
+    }
 
     func display(_ frame: DesktopFrame) {
         self.videoFrame = frame
@@ -63,7 +75,7 @@ final class PreviewCanvas: NSView {
         NSGraphicsContext.saveGraphicsState()
         defer { NSGraphicsContext.restoreGraphicsState() }
         NSBezierPath(rect: bounds).addClip()
-        NSColor(calibratedWhite: 0.025, alpha: 1).setFill()
+        (videoFrame == nil ? NSColor.textBackgroundColor : NSColor(calibratedWhite: 0.025, alpha: 1)).setFill()
         bounds.fill()
         guard let frame = videoFrame else {
             let text = placeholder as NSString
@@ -74,9 +86,7 @@ final class PreviewCanvas: NSView {
         let sourceWidth = CGFloat(CVPixelBufferGetWidth(frame.pixels))
         let sourceHeight = CGFloat(CVPixelBufferGetHeight(frame.pixels))
         clampPan()
-        let scale = min(bounds.width / sourceWidth, bounds.height / sourceHeight) * zoomScale
-        pictureRect = NSRect(x: (bounds.width - sourceWidth * scale) / 2 + pan.x,
-            y: (bounds.height - sourceHeight * scale) / 2 + pan.y, width: sourceWidth * scale, height: sourceHeight * scale)
+        let pictureRect = displayedImageRect
         if image == nil {
             let ci = CIImage(cvPixelBuffer: frame.pixels)
             image = context.createCGImage(ci, from: ci.extent)
@@ -106,6 +116,7 @@ final class PreviewCanvas: NSView {
         guard dragStart != nil, !didDrag else { return }
         guard let frame = videoFrame else { return }
         let point = convert(event.locationInWindow, from: nil)
+        let pictureRect = displayedImageRect
         guard pictureRect.contains(point), pictureRect.width > 0 else { return }
         let x = Int((point.x - pictureRect.minX) / pictureRect.width * CGFloat(CVPixelBufferGetWidth(frame.pixels)))
         let y = Int((point.y - pictureRect.minY) / pictureRect.height * CGFloat(CVPixelBufferGetHeight(frame.pixels)))

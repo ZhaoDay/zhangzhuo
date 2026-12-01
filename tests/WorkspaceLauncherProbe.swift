@@ -43,6 +43,13 @@ final class WorkspaceLauncherProbe: NSObject, NSApplicationDelegate {
         await pause(100)
     }
 
+    private func selectMenu(_ operations: Bool) async {
+        guard let info = (launcher.snapshot()["buttons"] as? [[String: Any]])?.first(where: {
+            $0["title"] as? String == (operations ? "窗口与快捷" : "应用") && $0["windowID"] as? Int == launcher.snapshot()["windowID"] as? Int
+        }) else { return }
+        await click(info)
+    }
+
     private func checkBarLayout(_ name: String, against initial: [String: Any]) {
         let snapshot = launcher.snapshot()
         let before = initial["barButtons"] as? [[String: Any]] ?? []
@@ -70,9 +77,128 @@ final class WorkspaceLauncherProbe: NSObject, NSApplicationDelegate {
         let beforeSwitch = switched
         if let previous = buttons.first(where: { $0["title"] as? String == "切换" }) { await click(previous) }
         checks[name + "SwitchHandlerWorks"] = switched == beforeSwitch + 1
+        result[name + "HandlerCounts"] = ["before": before, "after": [fitted, minimized, closed], "buttons": buttons]
+    }
+
+    private func checkInterfaceSettings(on id: CGDirectDisplayID, directory: URL) async {
+        guard let screen = NSScreen.screens.first(where: {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id
+        }) else { checks["settingsDisplayFound"] = false; return }
+        let initial = launcher.snapshot()
+        let initialBar = NSRectFromString(initial["barFrame"] as? String ?? "")
+        checks["barDefaultsToCenter"] = launcher.barPosition == .center && initialBar.midX == screen.frame.midX
+        probeDefaults.set("invalid", forKey: WorkspaceBarPosition.preferenceKey)
+        checks["invalidPositionFallsBackToCenter"] = launcher.barPosition == .center
+        for position in WorkspaceBarPosition.allCases {
+            launcher.collapse()
+            launcher.showFeedback("位置测试")
+            let frontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            launcher.setBarPosition(position)
+            let compact = launcher.snapshot()
+            let bar = NSRectFromString(compact["barFrame"] as? String ?? "")
+            let feedback = NSRectFromString(compact["feedbackFrame"] as? String ?? "")
+            let key = "position-" + position.rawValue
+            let expectedX: CGFloat
+            switch position {
+            case .left: expectedX = screen.frame.minX + 16
+            case .center: expectedX = screen.frame.midX - bar.width / 2
+            case .right: expectedX = screen.frame.maxX - 16 - bar.width
+            }
+            checks[key + "CompactPlacement"] = bar.minX == expectedX && bar.minY == initialBar.minY && bar.size == initialBar.size
+            checks[key + "FeedbackFollows"] = feedback.minX == bar.minX && feedback.width == bar.width && feedback.minY == bar.maxY + 8
+            checks[key + "KeepsFocus"] = NSWorkspace.shared.frontmostApplication?.processIdentifier == frontmost
+            checks[key + "SavedForNextLauncher"] = WorkspaceLauncher(defaults: probeDefaults).barPosition == position
+            launcher.expand()
+            checkBarLayout(key, against: compact)
+            await checkBarHandlers(key)
+            await capture(key + ".png", directory: directory)
+            if let more = (launcher.snapshot()["buttons"] as? [[String: Any]])?.first(where: { $0["title"] as? String == "更多应用" }) { await click(more) }
+            launcher.setProbeSearchText("loupe_position_test")
+            let searchBefore = launcher.snapshot()
+            let target: WorkspaceBarPosition = position == .left ? .right : .left
+            launcher.setBarPosition(target)
+            let search = launcher.snapshot()
+            let searchBar = NSRectFromString(search["barFrame"] as? String ?? "")
+            let searchPanel = NSRectFromString(search["overlayFrame"] as? String ?? "")
+            checks[key + "SearchMovesWithoutLosingInput"] = search["searchHasKeyboardFocus"] as? Bool == true
+                && search["searchText"] as? String == "loupe_position_test"
+                && search["windowID"] as? Int == searchBefore["windowID"] as? Int
+            checks[key + "SearchWithinDisplay"] = screen.frame.contains(searchPanel) && searchPanel.minY == searchBar.maxY + 8
+                && searchPanel.minX == (target == .left ? screen.frame.minX + 16 : screen.frame.maxX - 16 - searchPanel.width)
+        }
+        launcher.collapse(); launcher.setBarPosition(.right); launcher.stop(); launcher.show(on: id)
+        checks["barPositionSurvivesStopAndShow"] = NSRectFromString(launcher.snapshot()["barFrame"] as? String ?? "").maxX == screen.frame.maxX - 16
+        launcher.setBarPosition(.center)
+        checks["menuSizeDefaultsToStandard"] = launcher.menuSize == .standard
+        probeDefaults.set("invalid", forKey: WorkspaceMenuSize.preferenceKey)
+        checks["invalidMenuSizeFallsBackToStandard"] = launcher.menuSize == .standard
+        for size in WorkspaceMenuSize.allCases {
+            launcher.collapse(); launcher.setMenuSize(size); launcher.expand()
+            let snapshot = launcher.snapshot()
+            let bar = NSRectFromString(snapshot["barFrame"] as? String ?? "")
+            let overlay = NSRectFromString(snapshot["overlayFrame"] as? String ?? "")
+            let key = "menuSize-" + size.rawValue
+            checks[key + "TouchHeight"] = (snapshot["barButtons"] as? [[String: Any]])?.allSatisfy { $0["height"] as? Double == 56 * Double(size.scale) } == true
+            checks[key + "BarSizeAndBounds"] = bar.height == 80 * size.scale && bar.width == min(440 * size.scale, screen.frame.width - 32)
+                && screen.frame.contains(bar) && screen.frame.contains(overlay)
+            checks[key + "VisibleLabelsFit"] = (snapshot["buttons"] as? [[String: Any]])?.allSatisfy { $0["contentFits"] as? Bool == true } == true
+            checks[key + "Saved"] = WorkspaceLauncher(defaults: probeDefaults).menuSize == size
+            await checkBarHandlers(key)
+            await capture(key + ".png", directory: directory)
+            if let more = (launcher.snapshot()["buttons"] as? [[String: Any]])?.first(where: { $0["title"] as? String == "更多应用" }) { await click(more) }
+            launcher.setProbeSearchText("keep_size_input")
+            launcher.setMenuSize(size == .standard ? .large : .standard)
+            checks[key + "ResizePreservesSearchAndFocus"] = launcher.snapshot()["searchText"] as? String == "keep_size_input"
+                && launcher.snapshot()["searchHasKeyboardFocus"] as? Bool == true
+        }
+        launcher.collapse(); launcher.setMenuSize(.standard)
+        for (name, frame) in [("portrait", NSRect(x: -720, y: 20, width: 720, height: 1360)),
+                              ("landscape", NSRect(x: 1800, y: -720, width: 1360, height: 720)),
+                              ("narrow", NSRect(x: -360, y: -700, width: 360, height: 700))] {
+            for width in [min(440, frame.width - 32), min(640, frame.width - 32)] {
+                for position in WorkspaceBarPosition.allCases {
+                    let x = position.originX(in: frame, width: width)
+                    checks["bounds-\(name)-\(Int(width))-\(position.rawValue)"] = x >= frame.minX + 16 && x + width <= frame.maxX - 16
+                }
+            }
+        }
+        checks["appearanceDefaultsToSystem"] = WorkspaceAppearance.saved(in: probeDefaults) == .system
+        probeDefaults.set("invalid", forKey: WorkspaceAppearance.preferenceKey)
+        checks["invalidAppearanceFollowsSystem"] = WorkspaceAppearance.saved(in: probeDefaults) == .system
+        let previous = NSWorkspace.shared.frontmostApplication
+        let savedAppearance = NSApp.appearance
+        let controller = WorkspaceController()
+        controller.appearanceDefaults = probeDefaults
+        controller.buildConsole(); controller.selectConsolePage(.settings)
+        checks["aboutContainsVersionAndPermissions"] = controller.accessibilityStatus.stringValue.hasPrefix("辅助功能：")
+            && controller.capturePermissionStatus.stringValue.hasPrefix("屏幕录制：")
+        checks["menuSizeChoicesInSettings"] = (0..<2).map { controller.menuSizeControl.label(forSegment: $0) ?? "" } == ["标准", "大号"]
+        checks["settingsPageSelected"] = controller.consolePage == .settings && controller.consolePageViews[.settings]?.isHidden == false
+        checks["appearanceChoicesAndDefault"] = (0..<3).map { controller.appearanceControl.label(forSegment: $0) ?? "" } == ["跟随系统", "深色", "浅色"]
+            && controller.appearanceControl.selectedSegment == 0
+        for (index, mode) in WorkspaceAppearance.allCases.enumerated() {
+            controller.appearanceControl.selectedSegment = index
+            controller.appearanceControl.performClick(nil)
+            await pause(150)
+            let key = "appearance-" + mode.rawValue
+            checks[key + "Saved"] = WorkspaceAppearance.saved(in: probeDefaults) == mode
+            checks[key + "ApplicationAppearance"] = NSApp.appearance?.name == mode.appearance?.name
+            if let name = mode.appearance?.bestMatch(from: [.aqua, .darkAqua])?.rawValue {
+                let snapshot = launcher.snapshot()
+                checks[key + "ExistingWindowsUpdate"] = controller.window.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua])?.rawValue == name
+                    && snapshot["barAppearance"] as? String == name && snapshot["menuAppearance"] as? String == name
+            }
+            checks[key + "ConsoleScreenshot"] = await controller.captureConsoleWindow(controller.window, to: directory.appendingPathComponent(key + ".png"))
+            launcher.expand(); await capture(key + "-menu.png", directory: directory); launcher.collapse()
+        }
+        let restored = WorkspaceController(); restored.appearanceDefaults = probeDefaults; restored.buildConsole()
+        checks["newConsoleRestoresAppearanceChoice"] = restored.appearanceControl.selectedSegment == 2
+        restored.window.orderOut(nil); controller.window.orderOut(nil)
+        NSApp.appearance = savedAppearance; previous?.activate(options: [])
     }
 
     private func checkSecondaryWindowHandlers() async {
+        await selectMenu(true)
         let snapshot = launcher.snapshot()
         let buttons = snapshot["buttons"] as? [[String: Any]] ?? []
         let barID = (snapshot["barButtons"] as? [[String: Any]])?.first?["windowID"] as? Int
@@ -93,6 +219,7 @@ final class WorkspaceLauncherProbe: NSObject, NSApplicationDelegate {
 
     private func capture(_ name: String, directory: URL) async {
         guard CGPreflightScreenCaptureAccess() else { return }
+        await pause(120)
         let snapshot = launcher.snapshot()
         let panels = snapshot["panels"] as? [[String: Any]] ?? []
         do {
@@ -172,6 +299,7 @@ final class WorkspaceLauncherProbe: NSObject, NSApplicationDelegate {
                 }
             }
             launcher.expand()
+            await selectMenu(true)
             if let button = (launcher.snapshot()["buttons"] as? [[String: Any]])?.first(where: { $0["title"] as? String == "送回主屏" }) { await click(button) }
             await homeTask?.value
             await pause(200)
@@ -226,6 +354,7 @@ final class WorkspaceLauncherProbe: NSObject, NSApplicationDelegate {
                 }
             }
             launcher.expand()
+            await selectMenu(true)
             if let buttons = launcher.snapshot()["buttons"] as? [[String: Any]] {
                 if let plus = buttons.first(where: { $0["title"] as? String == "⌘＋" }) { await click(plus) }
                 if let minus = buttons.first(where: { $0["title"] as? String == "⌘－" }) { await click(minus) }
@@ -297,6 +426,7 @@ final class WorkspaceLauncherProbe: NSObject, NSApplicationDelegate {
                 }
             }
             launcher.expand()
+            await selectMenu(true)
             let started = Date()
             if let buttons = launcher.snapshot()["buttons"] as? [[String: Any]],
                let quit = buttons.first(where: { $0["title"] as? String == "退出应用…" }) { await click(quit) }
@@ -635,6 +765,16 @@ final class WorkspaceLauncherProbe: NSObject, NSApplicationDelegate {
         await pause(350)
         let initial = launcher.snapshot()
         result["initial"] = initial
+        if CommandLine.arguments.contains("--interface-only") {
+            await checkInterfaceSettings(on: id, directory: directory)
+            result["checks"] = checks; result["passed"] = checks.values.allSatisfy { $0 }
+            result["final"] = launcher.snapshot()
+            launcher.stop(); probeDefaults.removePersistentDomain(forName: probeSuite)
+            if let data = try? JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys]) {
+                try? data.write(to: directory.appendingPathComponent("probe-result.json"))
+            }
+            NSApp.terminate(nil); return
+        }
         if let buttons = initial["buttons"] as? [[String: Any]] {
             checks["compactTitlesFit"] = buttons.count == 3 && buttons.allSatisfy { $0["contentFits"] as? Bool == true }
             checks["compactButtonsFillWidth"] = buttons.reduce(0.0) { $0 + ($1["width"] as? Double ?? 0) } >= 360
@@ -659,6 +799,7 @@ final class WorkspaceLauncherProbe: NSObject, NSApplicationDelegate {
         checks["collapseRestoresApplicationLabel"] = (launcher.snapshot()["barButtons"] as? [[String: Any]])?.first?["title"] as? String == "应用"
         if let toggle = (initial["barButtons"] as? [[String: Any]])?.first { await click(toggle) }
         checks["samePositionThirdClickExpands"] = launcher.isExpanded
+        await selectMenu(true)
         checks["compactHasThreeControls"] = (initial["buttons"] as? [[String: Any]])?.compactMap { $0["title"] as? String } == ["应用", "切换", "最小化"]
         if let buttons = launcher.snapshot()["buttons"] as? [[String: Any]] {
             for title in ["⌘＋", "⌘－", "⌘0 还原"] {
@@ -670,6 +811,7 @@ final class WorkspaceLauncherProbe: NSObject, NSApplicationDelegate {
         if let buttons = launcher.snapshot()["buttons"] as? [[String: Any]],
            let move = buttons.first(where: { $0["title"] as? String == "移入当前 App" }) { await click(move) }
         checks["moveCurrentApplicationCallsHandler"] = moved == 1
+        await selectMenu(false)
         if let buttons = launcher.snapshot()["buttons"] as? [[String: Any]],
            let app = buttons.first(where: { ($0["app"] as? String)?.isEmpty == false }) {
             await click(app)
@@ -776,6 +918,7 @@ final class WorkspaceLauncherProbe: NSObject, NSApplicationDelegate {
             } catch { checks["pinConfigurationCompleted"] = false; result["pinError"] = error.localizedDescription }
         } else { checks["pinFixtureAvailable"] = false }
         launcher.expand()
+        await selectMenu(true)
         let windowControlsFrontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
 
         if let buttons = launcher.snapshot()["buttons"] as? [[String: Any]],
@@ -792,6 +935,7 @@ final class WorkspaceLauncherProbe: NSObject, NSApplicationDelegate {
         checks["closeClickCallsHandler"] = closed == 1
         checks["windowControlsKeepFocus"] = NSWorkspace.shared.frontmostApplication?.processIdentifier == windowControlsFrontmost
         launcher.expand()
+        await selectMenu(true)
         let heartbeat = Timer(timeInterval: 0.02, target: self,
             selector: #selector(tickQuitHeartbeat), userInfo: nil, repeats: true)
         RunLoop.main.add(heartbeat, forMode: .default)
@@ -819,6 +963,7 @@ final class WorkspaceLauncherProbe: NSObject, NSApplicationDelegate {
         checks["quitUsesCapturedTarget"] = quitInvokedTarget == "probe-app"
         launcher.onPrepareQuitApplication = { nil }
         launcher.expand()
+        await selectMenu(true)
         if let buttons = launcher.snapshot()["buttons"] as? [[String: Any]],
            let quit = buttons.first(where: { $0["title"] as? String == "退出应用…" }) { await click(quit) }
         checks["quitUnavailableWithoutTarget"] = launcher.snapshot()["confirmingQuit"] as? Bool == false
