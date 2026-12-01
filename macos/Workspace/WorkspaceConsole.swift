@@ -37,17 +37,21 @@ extension WorkspaceController {
         sidebar.autoresizingMask = [.height]; root.addSubview(sidebar)
         let nav = NSStackView(); nav.orientation = .vertical; nav.alignment = .leading; nav.spacing = 6
         nav.translatesAutoresizingMaskIntoConstraints = false; sidebar.addSubview(nav)
-        let brand = consoleLabel(AppBranding.name, size: 22, weight: .semibold)
+        let brand = consoleLabel(AppBranding.name, size: 24, weight: .semibold)
         let logo = NSImageView(image: NSApp.applicationIconImage)
         logo.imageScaling = .scaleProportionallyDown
         logo.identifier = NSUserInterfaceItemIdentifier("zhangzhuo-console-logo")
         logo.setAccessibilityLabel(AppBranding.name + " 标志")
-        logo.widthAnchor.constraint(equalToConstant: 28).isActive = true
-        logo.heightAnchor.constraint(equalToConstant: 28).isActive = true
-        let brandRow = consoleRow([logo, brand]); brandRow.spacing = 10
-        let subtitle = consoleLabel("手机上的 Mac 工作区", size: 12, secondary: true)
-        nav.addArrangedSubview(brandRow); nav.addArrangedSubview(subtitle)
-        nav.setCustomSpacing(24, after: subtitle)
+        logo.widthAnchor.constraint(equalToConstant: 64).isActive = true
+        logo.heightAnchor.constraint(equalToConstant: 64).isActive = true
+        let subtitle = consoleLabel(AppBranding.subtitle, size: 14, secondary: true)
+        subtitle.maximumNumberOfLines = 1
+        subtitle.lineBreakMode = .byTruncatingTail
+        subtitle.identifier = NSUserInterfaceItemIdentifier("zhangzhuo-console-subtitle")
+        let brandCopy = consoleStack([brand, subtitle]); brandCopy.spacing = 4
+        let brandRow = consoleRow([logo, brandCopy]); brandRow.spacing = 10
+        nav.addArrangedSubview(brandRow)
+        nav.setCustomSpacing(24, after: brandRow)
         for page in WorkspaceConsolePage.navigationOrder {
             let item = WorkspaceNavigationButton(title: page.title, target: self, action: #selector(selectConsolePagePressed(_:)))
             item.symbol = page.symbol; item.tag = page.rawValue; item.isBordered = false
@@ -254,7 +258,7 @@ extension WorkspaceController {
         accessibilityStatus.identifier = NSUserInterfaceItemIdentifier("zhangzhuo-accessibility-status")
         capturePermissionStatus.identifier = NSUserInterfaceItemIdentifier("zhangzhuo-capture-permission-status")
         addConsoleCard(consoleCard("关于掌桌", views: [consoleLabel("版本 \(version)（\(build)）", size: 14),
-            consoleHelp("手机上的 Mac 工作区。通过支持切换显示器的远控应用使用。"),
+            consoleHelp(AppBranding.subtitle + "。通过支持切换显示器的远控应用使用。"),
             consoleRow([consoleAction("GitHub 项目", action: #selector(openProjectPage)), NSView()])]), to: .settings)
         addConsoleCard(consoleCard("权限与帮助", views: [accessibilityStatus, capturePermissionStatus,
             consoleRow([consoleAction("刷新状态", action: #selector(refreshPermissionStatus)),
