@@ -409,29 +409,43 @@ struct WorkspaceWindowTarget {
             }
             movedTowardMain = true
         }
-        func validateDuringReturn() throws {
-            guard !application.isTerminated, CGMainDisplayID() == mainID,
-                  CGDisplayIsActive(displayID) == 1,
-                  axValue(window, kAXRoleAttribute) as? String == kAXWindowRole,
-                  let frame = axFrame(window),
-                  isWorkspaceWindowFrame(frame, in: CGDisplayBounds(displayID))
-                    || (movedTowardMain && isWorkspaceWindowFrame(frame, in: main)) else {
-                throw desktopError("窗口或屏幕已发生变化，请重试")
-            }
+        func validateDuringReturn() async throws {
+            let deadline = ProcessInfo.processInfo.systemUptime + 1.5
+            repeat {
+                try Task.checkCancellation()
+                guard !application.isTerminated, CGMainDisplayID() == mainID,
+                      CGDisplayIsActive(displayID) == 1 else {
+                    throw desktopError("窗口或屏幕已发生变化，请重试")
+                }
+                let role = axValue(window, kAXRoleAttribute) as? String
+                let frame = axFrame(window)
+                if let role, let frame {
+                    guard role == kAXWindowRole,
+                          isWorkspaceWindowFrame(frame, in: CGDisplayBounds(displayID))
+                            || (movedTowardMain && isWorkspaceWindowFrame(frame, in: main)) else {
+                        throw desktopError("窗口或屏幕已发生变化，请重试")
+                    }
+                    return
+                }
+                // Browsers may briefly stop answering AX during deminiaturization.
+                // Keep the captured window; never replace it with another window.
+                try await Task.sleep(nanoseconds: 50_000_000)
+            } while ProcessInfo.processInfo.systemUptime < deadline
+            throw desktopError("暂时无法读取窗口状态，请稍后重试")
         }
         func restoreMinimizedForMove() async throws {
             try Task.checkCancellation()
             // The initial move may already have succeeded while minimized.
             // Restoring size must keep operating on this captured window even
             // after its position crosses onto the main display.
-            try validateDuringReturn()
+            try await validateDuringReturn()
             guard AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse) == .success else {
                 throw desktopError("这个最小化窗口暂时无法送回主屏")
             }
             temporarilyRestored = true
             try await waitForWindowPlacementToSettle(window, application: application)
             try Task.checkCancellation()
-            try validateDuringReturn()
+            try await validateDuringReturn()
             guard CGMainDisplayID() == mainID else { throw desktopError("主屏已变化，请重试") }
             if sourceIDs.isEmpty { sourceIDs = sourceWindowIDs() }
         }
@@ -541,7 +555,13 @@ func waitForWindowPlacementToSettle(_ window: AXUIElement, application: NSRunnin
     var stableSince: TimeInterval?
     while ProcessInfo.processInfo.systemUptime < deadline {
         try Task.checkCancellation()
-        guard !application.isTerminated, let frame = axFrame(window) else { return }
+        guard !application.isTerminated else { return }
+        guard let frame = axFrame(window) else {
+            // A missing AX response during an animation is not a settled window.
+            previous = nil; stableSince = nil
+            try await Task.sleep(nanoseconds: 50_000_000)
+            continue
+        }
         let records = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] ?? []
         let matches = records.contains { info in
             guard info[kCGWindowOwnerPID as String] as? pid_t == application.processIdentifier,

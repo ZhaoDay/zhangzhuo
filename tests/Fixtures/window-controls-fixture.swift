@@ -29,6 +29,19 @@ final class FixtureWindow: NSWindow {
     var alternateAccessibilityTitle: String?
     var refusesAccessibilityPosition = false
     var clampsOversizedPosition = false
+    var stallsAfterDeminiaturize = false
+    var restoreStalls = 0
+    override func setAccessibilityMinimized(_ minimized: Bool) {
+        super.setAccessibilityMinimized(minimized)
+        if !minimized, stallsAfterDeminiaturize {
+            restoreStalls += 1
+            // Answer the setter, then simulate a browser's busy AX server
+            // during restoration, longer than the inventory's 150 ms timeout.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) {
+                Thread.sleep(forTimeInterval: 0.65)
+            }
+        }
+    }
     private func clamped(_ point: NSPoint, size: NSSize) -> NSPoint {
         guard clampsOversizedPosition,
               let screen = NSScreen.screens.first(where: { $0.frame.contains(NSPoint(x:point.x+40,y:point.y+40)) }),
@@ -117,15 +130,18 @@ final class Fixture: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         if CommandLine.arguments.contains("--return-all-windows") {
             for (index, title) in ["Loupe 批量遮挡窗口", "Loupe 批量最小化窗口", "Loupe 批量拒绝移动窗口"].enumerated() {
+                let transientRestore = index == 1 && CommandLine.arguments.contains("--transient-ax-restore")
+                let height: CGFloat = transientRestore ? screen.frame.height - 100 : 320
                 let sibling = FixtureWindow(contentRect: NSRect(x: screen.frame.minX + 30,
-                    y: screen.frame.maxY - 400, width: 400, height: 320),
+                    y: screen.frame.maxY - height - 80, width: 400, height: height),
                     styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
                 sibling.title = title
                 sibling.isReleasedWhenClosed = false
                 sibling.orderFront(nil)
                 sibling.setFrame(NSRect(x: screen.frame.minX + 30,
-                    y: screen.frame.maxY - 400, width: 400, height: 320), display: true)
+                    y: screen.frame.maxY - height - 80, width: 400, height: height), display: true)
                 sibling.refusesAccessibilityPosition = index == 2 && !CommandLine.arguments.contains("--allow-all-window-moves")
+                sibling.stallsAfterDeminiaturize = transientRestore
                 workspaceSiblings.append(sibling)
             }
             workspaceSiblings[1].miniaturize(nil)
@@ -199,6 +215,7 @@ final class Fixture: NSObject, NSApplicationDelegate, NSWindowDelegate {
             "windowID": window?.windowNumber ?? 0,
             "unexposedWindowID": unexposedWindow?.windowNumber ?? 0,
             "unexposedWindowVisible": unexposedWindow?.isVisible ?? false,
+            "restoreStalls": workspaceSiblings.reduce(0) { $0 + (($1 as? FixtureWindow)?.restoreStalls ?? 0) },
             "frame": window.map { NSStringFromRect($0.frame) } ?? "",
             "screenID": window?.screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber ?? 0,
             "screenFrame": window?.screen.map { NSStringFromRect($0.frame) } ?? "",

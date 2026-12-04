@@ -77,7 +77,7 @@ extension WorkspaceController {
             checks["mainScreenSiblingProtectedOnFailure"] = axFrame(mainSibling) == mainBefore
             first.terminate()
             guard await wait({ first.isTerminated }) else { throw desktopError("专用拒绝窗口进程未退出") }
-            let healthy = try await open("minimized", extra: ["--return-all-windows", "--allow-all-window-moves", "--main-window", "--hidden-unexposed-window"])
+            let healthy = try await open("minimized", extra: ["--return-all-windows", "--allow-all-window-moves", "--main-window", "--hidden-unexposed-window", "--transient-ax-restore"])
             guard let target = named("Loupe 批量最小化窗口", in: healthy) else { throw desktopError("测试窗口缺失") }
             guard let healthyMain = named("Loupe 主屏同应用专用测试", in: healthy) else { throw desktopError("主屏专用窗口缺失") }
             let healthyMainBefore = axFrame(healthyMain)
@@ -111,6 +111,11 @@ extension WorkspaceController {
             checks["stopKeepsConsoleAndRemovesLauncher"] = window.isVisible && !consoleClosed && launcher.snapshot()["visible"] as? Bool != true
             checks["minimizedWindowReturnedWithoutRestoring"] = axValue(target, kAXMinimizedAttribute) as? Bool == true
                 && axFrame(target).map { isWorkspaceWindowFrame($0, in: CGDisplayBounds(CGMainDisplayID())) } == true
+            let fixtureState = try JSONSerialization.jsonObject(with: Data(contentsOf: fixtureStateURL)) as? [String: Any]
+            checks["temporaryAXTimeoutDuringRestoreWasExercised"] = (fixtureState?["restoreStalls"] as? Int ?? 0) > 0
+            checks["tallMinimizedWindowFitsMainAfterTemporaryAXTimeout"] = axFrame(target).map {
+                CGDisplayBounds(CGMainDisplayID()).contains($0)
+            } == true
             checks["mainScreenSiblingProtectedOnSuccess"] = axFrame(healthyMain) == healthyMainBefore
             checks["disabledPreferenceSaved"] = !defaults.bool(forKey: "workspaceEnabled") && !workspaceEnabled
             checks["disabledStateAndButton"] = state.stringValue == "工作区已停用" && workspaceToggleButton?.title == "启用工作区"
